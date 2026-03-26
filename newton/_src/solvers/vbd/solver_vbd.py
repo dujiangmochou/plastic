@@ -87,6 +87,8 @@ from .rigid_vbd_kernels import (
     warmstart_body_body_contacts,  # Body-body (rigid-rigid) contacts (penalty warmstart)
     warmstart_body_particle_contacts,  # Body-particle soft contacts (penalty warmstart)
     warmstart_joints,  # Cable joints (stretch & bend)
+    # Utility kernels
+    set_joint_kappa_plastic_kernel,  # Set plastic curvature for a joint
 )
 from .tri_mesh_collision import (
     TriMeshCollisionDetector,
@@ -95,6 +97,36 @@ from .tri_mesh_collision import (
 
 # Export accumulate_contact_force_and_hessian for legacy collision_legacy.py compatibility
 __all__ = ["SolverVBD"]
+
+
+@wp.kernel
+def _copy_dynamic_body_state(
+    body_inv_mass: wp.array(dtype=float),
+    body_q_src: wp.array(dtype=wp.transform),
+    body_qd_src: wp.array(dtype=wp.spatial_vector),
+    body_q_dst: wp.array(dtype=wp.transform),
+    body_qd_dst: wp.array(dtype=wp.spatial_vector),
+):
+    """Copy integrated state for dynamic bodies while preserving external kinematic poses."""
+    i = wp.tid()
+    if body_inv_mass[i] > 0.0:
+        body_q_dst[i] = body_q_src[i]
+        body_qd_dst[i] = body_qd_src[i]
+
+
+@wp.kernel
+def _copy_kinematic_body_state(
+    body_inv_mass: wp.array(dtype=float),
+    body_q_src: wp.array(dtype=wp.transform),
+    body_qd_src: wp.array(dtype=wp.spatial_vector),
+    body_q_dst: wp.array(dtype=wp.transform),
+    body_qd_dst: wp.array(dtype=wp.spatial_vector),
+):
+    """Copy externally-authored kinematic body states."""
+    i = wp.tid()
+    if body_inv_mass[i] == 0.0:
+        body_q_dst[i] = body_q_src[i]
+        body_qd_dst[i] = body_qd_src[i]
 
 
 class SolverVBD(SolverBase):
@@ -202,6 +234,7 @@ class SolverVBD(SolverBase):
         rigid_body_contact_buffer_size: int = 64,
         rigid_body_particle_contact_buffer_size: int = 256,
         rigid_enable_dahl_friction: bool = False,  # Cable bending plasticity/hysteresis
+        rigid_enable_yield_plasticity: bool = False,  # Cable bending yield surface plasticity
     ):
         """
         Args:
@@ -273,6 +306,11 @@ class SolverVBD(SolverBase):
             rigid_enable_dahl_friction: Enable Dahl hysteresis friction model for cable bending (default: False).
                 Configure per-joint Dahl parameters via the solver-registered custom model attributes
                 ``model.vbd.dahl_eps_max`` and ``model.vbd.dahl_tau``.
+            rigid_enable_yield_plasticity: Enable yield surface plasticity for cable bending (default: False).
+                When enabled, plastic deformation accumulates when bending exceeds the yield threshold
+                specified by ``model.vbd.yield_bend``. Requires ``rigid_enable_dahl_friction=True`` for
+                proper hysteresis behavior. Use with ``integrate_with_external_rigid_solver=True`` for
+                hybrid solver setups.
 
         Note:
             - The `integrate_with_external_rigid_solver` argument enables one-way coupling between rigid body and soft body
@@ -330,6 +368,7 @@ class SolverVBD(SolverBase):
             rigid_body_contact_buffer_size,
             rigid_body_particle_contact_buffer_size,
             rigid_enable_dahl_friction,
+            rigid_enable_yield_plasticity,
         )
 
         # Rigid-only flag to control whether to update cross-step history
@@ -460,6 +499,7 @@ class SolverVBD(SolverBase):
         rigid_body_contact_buffer_size: int,
         rigid_body_particle_contact_buffer_size: int,
         rigid_enable_dahl_friction: bool,
+        rigid_enable_yield_plasticity: bool,
     ):
         """Initialize rigid body-specific AVBD data structures and settings.
 
@@ -467,6 +507,13 @@ class SolverVBD(SolverBase):
           - Rigid-only AVBD state (joints, body-body contacts, Dahl friction)
           - Shared interaction state for body-particle (rigid-particle) soft contacts
         """
+        # Keep feature flags defined regardless of initialization path so step()
+        # can branch safely in all rigid/external configurations.
+        self.enable_dahl_friction = False
+        self.enable_yield_plasticity = False
+        self.external_rigid_solver_enable_cable_joint_solve = False
+        self._enable_internal_rigid_solve = not self.integrate_with_external_rigid_solver
+
         # AVBD penalty parameters
         self.avbd_beta = rigid_avbd_beta
         self.avbd_gamma = rigid_avbd_gamma
@@ -483,13 +530,29 @@ class SolverVBD(SolverBase):
         # -------------------------------------------------------------
         # Rigid-only AVBD state (used when SolverVBD integrates bodies)
         # -------------------------------------------------------------
-        if not self.integrate_with_external_rigid_solver and model.body_count > 0:
-            # State storage
+        if model.body_count > 0:
+            # State storage (needed for both internal and external rigid solver modes)
             # Initialize to the current poses for the first step to avoid spurious finite-difference
             # velocities/friction impulses.
             self.body_q_prev = wp.clone(model.body_q).to(self.device)
             self.body_inertia_q = wp.zeros_like(model.body_q, device=self.device)  # inertial target poses for AVBD
 
+        # Kinematic body support: create effective inv_mass / inv_inertia arrays
+        # with kinematic bodies zeroed out.
+        self._init_kinematic_state()
+        has_dynamic_rigid_bodies = False
+        if model.body_count > 0:
+            has_dynamic_rigid_bodies = bool(np.any(self.body_inv_mass_effective.numpy() > 0.0))
+
+        # In external-rigid mode, still enable internal AVBD rigid solve when
+        # dynamic bodies exist (e.g., rope), while preserving externally-authored
+        # kinematic bodies.
+        self._enable_internal_rigid_solve = (not self.integrate_with_external_rigid_solver) or has_dynamic_rigid_bodies
+        self.external_rigid_solver_enable_cable_joint_solve = (
+            self.integrate_with_external_rigid_solver and has_dynamic_rigid_bodies and model.joint_count > 0
+        )
+
+        if self._enable_internal_rigid_solve and model.body_count > 0:
             # Adjacency and dimensions
             self.rigid_adjacency = self._compute_rigid_force_element_adjacency(model).to(self.device)
 
@@ -571,6 +634,52 @@ class SolverVBD(SolverBase):
                         self._init_dahl_params(0.5, 1.0, model)
 
         # -------------------------------------------------------------
+        # Cable joint plasticity state (Dahl friction and yield surface plasticity)
+        # This state is needed even in external rigid solver mode for cable plasticity.
+        # -------------------------------------------------------------
+        if model.joint_count > 0 and (rigid_enable_dahl_friction or rigid_enable_yield_plasticity):
+            # Initialize Dahl and plasticity state if not already initialized above
+            if not hasattr(self, "joint_sigma_prev"):
+                # Dahl friction model (cable bending plasticity)
+                # State variables for Dahl hysteresis (persistent across timesteps)
+                self.joint_sigma_prev = wp.zeros(model.joint_count, dtype=wp.vec3, device=self.device)
+                self.joint_kappa_prev = wp.zeros(model.joint_count, dtype=wp.vec3, device=self.device)
+                self.joint_dkappa_prev = wp.zeros(model.joint_count, dtype=wp.vec3, device=self.device)
+
+                # Pre-computed Dahl parameters (frozen during iterations, updated per timestep)
+                self.joint_sigma_start = wp.zeros(model.joint_count, dtype=wp.vec3, device=self.device)
+                self.joint_C_fric = wp.zeros(model.joint_count, dtype=wp.vec3, device=self.device)
+
+                # Dahl model configuration
+                self.enable_dahl_friction = rigid_enable_dahl_friction
+                self.joint_dahl_eps_max = wp.zeros(model.joint_count, dtype=float, device=self.device)
+                self.joint_dahl_tau = wp.zeros(model.joint_count, dtype=float, device=self.device)
+
+                if rigid_enable_dahl_friction:
+                    # Read per-joint Dahl parameters from model.vbd if present; otherwise use defaults (eps_max=0.5, tau=1.0).
+                    # Recommended: call SolverVBD.register_custom_attributes(builder) before finalize() to allocate these arrays.
+                    vbd_attrs: Any = getattr(model, "vbd", None)
+                    if vbd_attrs is not None and hasattr(vbd_attrs, "dahl_eps_max") and hasattr(vbd_attrs, "dahl_tau"):
+                        self.joint_dahl_eps_max = vbd_attrs.dahl_eps_max
+                        self.joint_dahl_tau = vbd_attrs.dahl_tau
+                    else:
+                        self._init_dahl_params(0.5, 1.0, model)
+
+            # Yield surface plasticity state (plastic curvature)
+            self.joint_kappa_plastic_prev = wp.zeros(model.joint_count, dtype=wp.vec3, device=self.device)
+            self.enable_yield_plasticity = rigid_enable_yield_plasticity
+            self.joint_yield_bend = wp.zeros(model.joint_count, dtype=float, device=self.device)
+
+            if rigid_enable_yield_plasticity:
+                # Read per-joint yield thresholds from model.vbd if present
+                vbd_attrs: Any = getattr(model, "vbd", None)
+                if vbd_attrs is not None and hasattr(vbd_attrs, "yield_bend"):
+                    self.joint_yield_bend = vbd_attrs.yield_bend
+                else:
+                    # Default: no yield (infinite threshold)
+                    self.joint_yield_bend.fill_(0.0)
+
+        # -------------------------------------------------------------
         # Body-particle interaction - shared state
         # -------------------------------------------------------------
         # Soft contact penalties (adaptive penalties for body-particle contacts)
@@ -587,10 +696,6 @@ class SolverVBD(SolverBase):
         self.body_particle_contact_material_ke = wp.zeros(max_soft_contacts, dtype=float, device=self.device)
         self.body_particle_contact_material_kd = wp.zeros(max_soft_contacts, dtype=float, device=self.device)
         self.body_particle_contact_material_mu = wp.zeros(max_soft_contacts, dtype=float, device=self.device)
-
-        # Kinematic body support: create effective inv_mass / inv_inertia arrays
-        # with kinematic bodies zeroed out.
-        self._init_kinematic_state()
 
         # Validation
         has_bodies = self.model.body_count > 0
@@ -1015,7 +1120,8 @@ class SolverVBD(SolverBase):
     def register_custom_attributes(cls, builder: ModelBuilder) -> None:
         """Register solver-specific custom Model attributes for SolverVBD.
 
-        Currently used for cable bending plasticity/hysteresis (Dahl friction model).
+        Currently used for cable bending plasticity/hysteresis (Dahl friction model)
+        and yield surface plasticity.
 
         Attributes are declared in the ``vbd`` namespace so they can be authored in scenes
         and in USD as ``newton:vbd:<attr>``.
@@ -1040,6 +1146,132 @@ class SolverVBD(SolverBase):
                 namespace="vbd",
             )
         )
+        builder.add_custom_attribute(
+            ModelBuilder.CustomAttribute(
+                name="yield_bend",
+                frequency=Model.AttributeFrequency.JOINT,
+                assignment=Model.AttributeAssignment.MODEL,
+                dtype=wp.float32,
+                default=0.0,
+                namespace="vbd",
+            )
+        )
+
+    def set_cable_yield_plasticity_parameters(
+        self, yield_bend: float | list[float] | dict[int, float], model: Model, joint_indices: list[int] | None = None
+    ) -> None:
+        """Set yield surface plasticity threshold for cable bending.
+
+        This method sets yield thresholds for cable joints. Plastic deformation accumulates
+        when the bending curvature exceeds this threshold.
+
+        Args:
+            yield_bend: Yield surface plasticity threshold [rad]. Can be:
+                - float: uniform threshold for all joints (or specified joints)
+                - list[float]: per-joint thresholds (length must match joint_indices length)
+                - dict[int, float]: per-joint thresholds keyed by joint index
+            model: The Model object (used to verify joint count).
+            joint_indices: Optional list of joint indices to apply the threshold to.
+                If None and yield_bend is a float, applies to all joints.
+                If None and yield_bend is a dict, applies to keys in the dict.
+                Required when yield_bend is a list.
+
+        Examples:
+            Set uniform threshold for all joints:
+                >>> solver.set_cable_yield_plasticity_parameters(0.5, model)
+
+            Set uniform threshold for specific joints:
+                >>> solver.set_cable_yield_plasticity_parameters(0.5, model, joint_indices=[10, 11])
+
+            Set per-joint thresholds:
+                >>> solver.set_cable_yield_plasticity_parameters({10: 0.5, 11: 0.3}, model)
+
+        Note:
+            For advanced usage, you can also set ``model.vbd.yield_bend[joint_index]`` directly
+            after calling :meth:`finalize` on the ModelBuilder.
+        """
+        if not hasattr(self, "joint_yield_bend"):
+            raise RuntimeError(
+                "Yield plasticity is not enabled. Initialize SolverVBD with "
+                "rigid_enable_yield_plasticity=True and ensure the model has joints."
+            )
+
+        if model.joint_count == 0:
+            raise ValueError("Model has no joints")
+
+        if isinstance(yield_bend, dict):
+            # Set per-joint thresholds from dictionary
+            for joint_idx, threshold in yield_bend.items():
+                if 0 <= joint_idx < model.joint_count:
+                    self.joint_yield_bend[joint_idx] = threshold
+                else:
+                    raise ValueError(f"Joint index {joint_idx} out of range [0, {model.joint_count})")
+        elif isinstance(yield_bend, list):
+            # Set per-joint thresholds from list
+            if joint_indices is None:
+                raise ValueError("joint_indices must be provided when yield_bend is a list")
+            if len(yield_bend) != len(joint_indices):
+                raise ValueError(f"yield_bend list length ({len(yield_bend)}) must match joint_indices length ({len(joint_indices)})")
+            for idx, joint_idx in enumerate(joint_indices):
+                if 0 <= joint_idx < model.joint_count:
+                    self.joint_yield_bend[joint_idx] = yield_bend[idx]
+                else:
+                    raise ValueError(f"Joint index {joint_idx} out of range [0, {model.joint_count})")
+        elif isinstance(yield_bend, (int, float)):
+            # Set uniform threshold
+            threshold = float(yield_bend)
+            if joint_indices is None:
+                # Apply to all joints
+                self.joint_yield_bend.fill_(threshold)
+            else:
+                # Apply to specific joints only
+                for joint_idx in joint_indices:
+                    if 0 <= joint_idx < model.joint_count:
+                        self.joint_yield_bend[joint_idx] = threshold
+                    else:
+                        raise ValueError(f"Joint index {joint_idx} out of range [0, {model.joint_count})")
+        else:
+            raise TypeError(f"yield_bend must be float, list, or dict, got {type(yield_bend)}")
+
+    def set_joint_plastic_curvature(self, joint_index: int, kappa_plastic: tuple[float, float, float] | wp.vec3) -> None:
+        """Set the plastic curvature for a specific joint.
+
+        This directly sets the plastic deformation state for a joint, which creates
+        a permanent bend at that joint location.
+
+        Args:
+            joint_index: Index of the joint to modify.
+            kappa_plastic: Plastic curvature vector as (kx, ky, kz) [rad].
+                For example, (0.0, 0.0, np.pi/2) creates a 90-degree bend around the Z-axis.
+
+        Example:
+            Create a 90-degree bend around Z-axis at joint 10:
+                >>> solver.set_joint_plastic_curvature(10, (0.0, 0.0, np.pi/2))
+        """
+        if not hasattr(self, "joint_kappa_plastic_prev"):
+            raise RuntimeError(
+                "Plasticity is not enabled. Initialize SolverVBD with "
+                "rigid_enable_yield_plasticity=True and ensure the model has joints."
+            )
+
+        if not (0 <= joint_index < self.model.joint_count):
+            raise ValueError(f"Joint index {joint_index} out of range [0, {self.model.joint_count})")
+
+        if isinstance(kappa_plastic, (tuple, list)):
+            kappa_vec = wp.vec3(float(kappa_plastic[0]), float(kappa_plastic[1]), float(kappa_plastic[2]))
+        elif isinstance(kappa_plastic, wp.vec3):
+            kappa_vec = kappa_plastic
+        else:
+            raise TypeError(f"kappa_plastic must be tuple/list/vec3, got {type(kappa_plastic)}")
+
+        # Launch kernel to set the plastic curvature
+        wp.launch(
+            kernel=set_joint_kappa_plastic_kernel,
+            inputs=[self.joint_kappa_plastic_prev, joint_index, kappa_vec],
+            dim=self.model.joint_count,
+            device=self.device,
+        )
+        wp.synchronize_stream(self.device)
 
     # =====================================================
     # Adjacency Building Methods
@@ -1382,7 +1614,7 @@ class SolverVBD(SolverBase):
         if control is None:
             control = self.model.control(clone_variables=False)
 
-        self._initialize_rigid_bodies(state_in, control, contacts, dt, update_rigid_history)
+        self._initialize_rigid_bodies(state_in, state_out, control, contacts, dt, update_rigid_history)
         self._initialize_particles(state_in, state_out, dt)
 
         for iter_num in range(self.iterations):
@@ -1496,6 +1728,7 @@ class SolverVBD(SolverBase):
     def _initialize_rigid_bodies(
         self,
         state_in: State,
+        state_out: State,
         control: Control,
         contacts: Contacts | None,
         dt: float,
@@ -1516,7 +1749,10 @@ class SolverVBD(SolverBase):
         # ---------------------------
         # Rigid-only initialization
         # ---------------------------
-        if model.body_count > 0 and not self.integrate_with_external_rigid_solver:
+        # Enable forward integration for DYNAMIC bodies (rope) even in external_rigid mode.
+        # The forward_step_rigid_bodies kernel correctly skips KINEMATIC bodies (robot)
+        # and only integrates DYNAMIC bodies with gravity.
+        if model.body_count > 0:
             # Accumulate per-DOF joint forces (joint_f) into body spatial wrenches.
             # Clone body_f to avoid mutating user state; the clone is used only for integration.
             body_f_for_integration = state_in.body_f
@@ -1568,57 +1804,98 @@ class SolverVBD(SolverBase):
                 device=self.device,
             )
 
+            # In external-rigid mode, callers provide current kinematic body poses in
+            # state_out. Forward integration above updates dynamic bodies in state_in
+            # only, so copy just the dynamic subset to state_out to keep output state
+            # consistent while preserving externally-authored kinematics.
+            if self.integrate_with_external_rigid_solver:
+                wp.launch(
+                    kernel=_copy_dynamic_body_state,
+                    dim=model.body_count,
+                    inputs=[
+                        self.body_inv_mass_effective,
+                        state_in.body_q,
+                        state_in.body_qd,
+                    ],
+                    outputs=[
+                        state_out.body_q,
+                        state_out.body_qd,
+                    ],
+                    device=self.device,
+                )
+                # Keep externally-integrated kinematic bodies in state_in so the
+                # AVBD iteration reads current external poses instead of stale ones.
+                wp.launch(
+                    kernel=_copy_kinematic_body_state,
+                    dim=model.body_count,
+                    inputs=[
+                        self.body_inv_mass_effective,
+                        state_out.body_q,
+                        state_out.body_qd,
+                    ],
+                    outputs=[
+                        state_in.body_q,
+                        state_in.body_qd,
+                    ],
+                    device=self.device,
+                )
+
             if update_rigid_history:
                 # Contact warmstarts / adjacency are optional: skip completely if contacts=None.
                 if contacts is not None:
-                    # Use the Contacts buffer capacity as launch dimension
-                    contact_launch_dim = contacts.rigid_contact_max
+                    # Build body-body contact adjacency only when this solver
+                    # owns rigid AVBD iterations.
+                    if self._enable_internal_rigid_solve:
+                        # Use the Contacts buffer capacity as launch dimension
+                        contact_launch_dim = contacts.rigid_contact_max
 
-                    # Build per-body contact lists once per step
-                    # Build body-body (rigid-rigid) contact lists
-                    self.body_body_contact_counts.zero_()
-                    wp.launch(
-                        kernel=build_body_body_contact_lists,
-                        dim=contact_launch_dim,
-                        inputs=[
-                            contacts.rigid_contact_count,
-                            contacts.rigid_contact_shape0,
-                            contacts.rigid_contact_shape1,
-                            model.shape_body,
-                            self.body_body_contact_buffer_pre_alloc,
-                        ],
-                        outputs=[
-                            self.body_body_contact_counts,
-                            self.body_body_contact_indices,
-                        ],
-                        device=self.device,
-                    )
+                        # Build per-body contact lists once per step
+                        # Build body-body (rigid-rigid) contact lists
+                        self.body_body_contact_counts.zero_()
+                        wp.launch(
+                            kernel=build_body_body_contact_lists,
+                            dim=contact_launch_dim,
+                            inputs=[
+                                contacts.rigid_contact_count,
+                                contacts.rigid_contact_shape0,
+                                contacts.rigid_contact_shape1,
+                                model.shape_body,
+                                self.body_body_contact_buffer_pre_alloc,
+                            ],
+                            outputs=[
+                                self.body_body_contact_counts,
+                                self.body_body_contact_indices,
+                            ],
+                            device=self.device,
+                        )
 
                     # Warmstart AVBD body-body contact penalties and pre-compute material properties
-                    wp.launch(
-                        kernel=warmstart_body_body_contacts,
-                        inputs=[
-                            contacts.rigid_contact_count,
-                            contacts.rigid_contact_shape0,
-                            contacts.rigid_contact_shape1,
-                            model.shape_material_ke,
-                            model.shape_material_kd,
-                            model.shape_material_mu,
-                            self.k_start_body_contact,
-                        ],
-                        outputs=[
-                            self.body_body_contact_penalty_k,
-                            self.body_body_contact_material_ke,
-                            self.body_body_contact_material_kd,
-                            self.body_body_contact_material_mu,
-                        ],
-                        dim=contact_launch_dim,
-                        device=self.device,
-                    )
+                    # Only do this if body-body contact arrays are initialized (not in external rigid solver mode)
+                    if hasattr(self, "body_body_contact_penalty_k"):
+                        wp.launch(
+                            kernel=warmstart_body_body_contacts,
+                            inputs=[
+                                contacts.rigid_contact_count,
+                                contacts.rigid_contact_shape0,
+                                contacts.rigid_contact_shape1,
+                                model.shape_material_ke,
+                                model.shape_material_kd,
+                                model.shape_material_mu,
+                                self.k_start_body_contact,
+                            ],
+                            outputs=[
+                                self.body_body_contact_penalty_k,
+                                self.body_body_contact_material_ke,
+                                self.body_body_contact_material_kd,
+                                self.body_body_contact_material_mu,
+                            ],
+                            dim=contact_launch_dim,
+                            device=self.device,
+                        )
 
                 # Warmstart AVBD penalty parameters for joints using the same cadence
-                # as rigid history updates.
-                if model.joint_count > 0:
+                # as rigid history updates. Only do this if joint penalties are initialized.
+                if model.joint_count > 0 and hasattr(self, "joint_penalty_k"):
                     wp.launch(
                         kernel=warmstart_joints,
                         inputs=[
@@ -1631,44 +1908,52 @@ class SolverVBD(SolverBase):
                         device=self.device,
                     )
 
-            # Compute Dahl hysteresis parameters for cable bending (once per timestep, frozen during iterations)
-            if self.enable_dahl_friction and model.joint_count > 0:
-                wp.launch(
-                    kernel=compute_cable_dahl_parameters,
-                    inputs=[
-                        model.joint_type,
-                        model.joint_enabled,
-                        model.joint_parent,
-                        model.joint_child,
-                        model.joint_X_p,
-                        model.joint_X_c,
-                        self.joint_constraint_start,
-                        self.joint_penalty_k_max,
-                        self.body_q_prev,  # Use previous body transforms (start of step) for linearization
-                        model.body_q,  # rest body transforms
-                        self.joint_sigma_prev,
-                        self.joint_kappa_prev,
-                        self.joint_dkappa_prev,
-                        self.joint_dahl_eps_max,
-                        self.joint_dahl_tau,
-                    ],
-                    outputs=[
-                        self.joint_sigma_start,
-                        self.joint_C_fric,
-                    ],
-                    dim=model.joint_count,
-                    device=self.device,
+        # Compute Dahl hysteresis parameters for cable bending (once per timestep, frozen during iterations).
+        # This is needed for cable plasticity even in external rigid solver mode.
+        # The forward_step_rigid_bodies kernel above creates body_q_prev for dynamic bodies.
+        if model.body_count > 0 and self.enable_dahl_friction and model.joint_count > 0:
+            # Ensure joint constraint layout is initialized for external solver mode
+            if not hasattr(self, "joint_constraint_start"):
+                self._init_joint_constraint_layout()
+                self.joint_penalty_k = self._init_joint_penalty_k(
+                    self.rigid_joint_linear_k_start, self.rigid_joint_angular_k_start
                 )
+
+            wp.launch(
+                kernel=compute_cable_dahl_parameters,
+                inputs=[
+                    model.joint_type,
+                    model.joint_enabled,
+                    model.joint_parent,
+                    model.joint_child,
+                    model.joint_X_p,
+                    model.joint_X_c,
+                    self.joint_constraint_start,
+                    self.joint_penalty_k_max,
+                    self.body_q_prev,  # Use previous body transforms (start of step) for linearization
+                    model.body_q,  # rest body transforms
+                    self.joint_sigma_prev,
+                    self.joint_kappa_prev,
+                    self.joint_dkappa_prev,
+                    self.joint_dahl_eps_max,
+                    self.joint_dahl_tau,
+                ],
+                outputs=[
+                    self.joint_sigma_start,
+                    self.joint_C_fric,
+                ],
+                dim=model.joint_count,
+                device=self.device,
+            )
 
         # ---------------------------
         # Body-particle interaction
         # ---------------------------
         if model.particle_count > 0 and update_rigid_history and contacts is not None:
-            # Build body-particle (rigid-particle) contact lists only when SolverVBD
-            # is integrating rigid bodies itself; the external rigid solver path
-            # does not use these per-body adjacency structures. Also skip if there
-            # are no rigid bodies in the model.
-            if not self.integrate_with_external_rigid_solver and model.body_count > 0:
+            # Build body-particle (rigid-particle) contact lists only when this
+            # solver owns rigid AVBD iterations. Also skip if there are no rigid
+            # bodies in the model.
+            if self._enable_internal_rigid_solve and model.body_count > 0:
                 self.body_particle_contact_counts.zero_()
                 wp.launch(
                     kernel=build_body_particle_contact_lists,
@@ -1912,13 +2197,11 @@ class SolverVBD(SolverBase):
         model = self.model
 
         # Early-return path:
-        # - If rigid bodies are integrated by an external solver, skip the AVBD rigid-body solve but still
-        #   update body-particle soft-contact penalties so adaptive stiffness is used for particle-shape
-        #   interaction.
-        # - If there are no rigid bodies at all (body_count == 0), we likewise skip the rigid-body solve,
-        #   but must still update particle-shape soft-contact penalties (e.g., particles colliding with the
-        #   ground plane where shape_body == -1).
-        skip_rigid_solve = self.integrate_with_external_rigid_solver or model.body_count == 0
+        # - If this solver does not own rigid AVBD iterations (pure external-rigid
+        #   mode with no dynamic rigid bodies), skip rigid solve but still update
+        #   body-particle soft-contact penalties for particle-shape interaction.
+        # - If there are no rigid bodies at all (body_count == 0), likewise skip.
+        skip_rigid_solve = (not self._enable_internal_rigid_solve) or model.body_count == 0
         if skip_rigid_solve:
             if model.particle_count > 0 and contacts is not None:
                 # Use external rigid poses when enabled; otherwise use the current VBD poses.
@@ -2340,24 +2623,27 @@ class SolverVBD(SolverBase):
         """
         model = self.model
 
-        # Early exit if no rigid bodies or rigid bodies are driven by an external solver
-        if model.body_count == 0 or self.integrate_with_external_rigid_solver:
+        # Early exit if no rigid bodies
+        if model.body_count == 0:
             return
 
-        # Velocity update (BDF1) after all iterations
-        wp.launch(
-            kernel=update_body_velocity,
-            inputs=[
-                dt,
-                state_out.body_q,
-                model.body_com,
-            ],
-            outputs=[self.body_q_prev, state_out.body_qd],
-            dim=model.body_count,
-            device=self.device,
-        )
+        # Velocity update (BDF1) after all iterations - only when this solver
+        # owns rigid AVBD iterations.
+        if self._enable_internal_rigid_solve:
+            wp.launch(
+                kernel=update_body_velocity,
+                inputs=[
+                    dt,
+                    state_out.body_q,
+                    model.body_com,
+                ],
+                outputs=[self.body_q_prev, state_out.body_qd],
+                dim=model.body_count,
+                device=self.device,
+            )
 
-        # Update Dahl hysteresis state after solver convergence (for next timestep's memory)
+        # Update Dahl hysteresis state after solver convergence (for next timestep's memory).
+        # This is needed for cable plasticity even in external rigid solver mode.
         if self.enable_dahl_friction and model.joint_count > 0:
             wp.launch(
                 kernel=update_cable_dahl_state,

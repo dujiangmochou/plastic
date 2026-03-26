@@ -20,7 +20,7 @@
 # Creates a pile of 40 cables (10 per layer x 4 layers) with alternating
 # orientations (X/Y axis) and sinusoidal waviness. Tests multi-body contact
 # resolution, stacking stability, and friction in dense cable assemblies.
-#
+# python -m newton.examples.cable.example_cable_pile
 ###########################################################################
 
 import math

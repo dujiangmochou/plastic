@@ -6149,6 +6149,8 @@ class ModelBuilder:
         stretch_damping: float | None = None,
         bend_stiffness: float | None = None,
         bend_damping: float | None = None,
+        yield_bend: float | None = None,
+        yield_bend_per_joint: dict[int, float] | None = None,
         closed: bool = False,
         label: str | None = None,
         wrap_in_articulation: bool = True,
@@ -6182,6 +6184,13 @@ class ModelBuilder:
                 defaults to 0.0.
             bend_damping: Bend/twist damping for the cable joints (applied per-joint; not length-normalized). If None,
                 defaults to 0.0.
+            yield_bend: Yield surface plasticity threshold [rad] for cable bending. If provided, sets
+                the per-joint ``yield_bend`` attribute (``model.vbd.yield_bend``) for all created joints.
+                Use with :class:`newton.solvers.SolverVBD` with ``rigid_enable_yield_plasticity=True``.
+            yield_bend_per_joint: Per-joint yield thresholds as {local_joint_index: threshold} dict.
+                Local index 0 corresponds to the first joint (between bodies 0 and 1).
+                Overrides ``yield_bend`` for specified joints. Use with :class:`newton.solvers.SolverVBD`
+                with ``rigid_enable_yield_plasticity=True``.
             closed: If True, connects the last segment back to the first to form a closed loop. If False,
                 creates an open chain. Note: rods require at least 2 segments.
             label: Optional label prefix for bodies, shapes, and joints.
@@ -6269,6 +6278,8 @@ class ModelBuilder:
             stretch_damping=stretch_damping,
             bend_stiffness=bend_stiffness,
             bend_damping=bend_damping,
+            yield_bend=yield_bend,
+            yield_bend_per_joint=yield_bend_per_joint,
             label=label,
             wrap_in_articulation=False,
             quaternions=quaternions,
@@ -6324,6 +6335,15 @@ class ModelBuilder:
                 )
                 link_joints.append(j_loop)
 
+                # Set yield_bend attribute for loop-closing joint if specified
+                if yield_bend is not None:
+                    yield_bend_attrs = {"vbd:yield_bend": [yield_bend]}
+                    self._process_custom_attributes(
+                        entity_index=[j_loop],
+                        custom_attrs=yield_bend_attrs,
+                        expected_frequency=Model.AttributeFrequency.JOINT,
+                    )
+
         return link_bodies, link_joints
 
     def add_rod_graph(
@@ -6336,6 +6356,8 @@ class ModelBuilder:
         stretch_damping: float | None = None,
         bend_stiffness: float | None = None,
         bend_damping: float | None = None,
+        yield_bend: float | None = None,
+        yield_bend_per_joint: dict[int, float] | None = None,
         label: str | None = None,
         wrap_in_articulation: bool = True,
         quaternions: list[Quat] | None = None,
@@ -6377,6 +6399,10 @@ class ModelBuilder:
             bend_stiffness: Material-like bend/twist stiffness (EI) [N*m^2], normalized by edge
                 length into an effective joint stiffness [N*m]. Defaults to 0.0.
             bend_damping: Bend/twist damping (per joint). Defaults to 0.0.
+            yield_bend: Yield surface plasticity threshold [rad] for cable bending. If provided, sets
+                the per-joint ``yield_bend`` attribute (``model.vbd.yield_bend``) for all created joints.
+                Use with :class:`newton.solvers.SolverVBD` with ``rigid_enable_yield_plasticity=True``.
+                Can be overridden per-joint by modifying ``model.vbd.yield_bend`` after finalization.
             label: Optional label prefix for bodies, shapes, joints, and articulations.
             wrap_in_articulation: If True, wraps the generated joint forest into one articulation
                 per connected component.
@@ -6706,6 +6732,35 @@ class ModelBuilder:
                         for si in self.body_shapes.get(bi, []):
                             for sj in self.body_shapes.get(bj, []):
                                 self.add_shape_collision_filter_pair(int(si), int(sj))
+
+        # Set yield_bend attribute for all created joints if specified
+        if yield_bend is not None and all_joints:
+            yield_bend_attrs = {f"vbd:yield_bend": [yield_bend] * len(all_joints)}
+            self._process_custom_attributes(
+                entity_index=all_joints,
+                custom_attrs=yield_bend_attrs,
+                expected_frequency=Model.AttributeFrequency.JOINT,
+            )
+
+        # Set per-joint yield_bend thresholds if specified
+        if yield_bend_per_joint is not None and all_joints:
+            # Build per-joint yield thresholds
+            # yield_bend_per_joint uses local joint indexing (0-based)
+            yield_bend_list = [yield_bend] * len(all_joints)  # Start with default value
+            for local_idx, threshold in yield_bend_per_joint.items():
+                if 0 <= local_idx < len(all_joints):
+                    yield_bend_list[local_idx] = threshold
+                else:
+                    raise ValueError(
+                        f"yield_bend_per_joint index {local_idx} out of range "
+                        f"[0, {len(all_joints) - 1}]"
+                    )
+            yield_bend_attrs = {f"vbd:yield_bend": yield_bend_list}
+            self._process_custom_attributes(
+                entity_index=all_joints,
+                custom_attrs=yield_bend_attrs,
+                expected_frequency=Model.AttributeFrequency.JOINT,
+            )
 
         return edge_bodies, all_joints
 

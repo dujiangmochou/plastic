@@ -3515,3 +3515,20 @@ def update_cable_dahl_state(
     joint_sigma_prev[j] = sigma_final_out
     joint_kappa_prev[j] = kappa_final
     joint_dkappa_prev[j] = d_kappa_out
+
+
+# ---------------------------------
+# Utility kernels
+# ---------------------------------
+
+
+@wp.kernel
+def set_joint_kappa_plastic_kernel(
+    joint_kappa_plastic: wp.array(dtype=wp.vec3),
+    joint_index: int,
+    kappa_value: wp.vec3,
+):
+    """Set plastic curvature for a single joint."""
+    i = wp.tid()
+    if i == joint_index:
+        joint_kappa_plastic[i] = kappa_value

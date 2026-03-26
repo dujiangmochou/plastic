@@ -1,0 +1,923 @@
+# SPDX-FileCopyrightText: Copyright (c) 2025 The Newton Developers
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+###########################################################################
+# Franka Rope Plasticity Demo
+#
+# Demonstrates a Franka robot picking up and placing a rope with permanent
+# L-shaped deformation caused by plasticity at the 11th joint.
+#
+# Features:
+# - 30-capsule rope using VBD (AVBD) cable joints
+# - Yield surface plasticity for permanent L-shape deformation
+# - The 11th joint (index 10) has a 90-degree bend around Z-axis
+# - Robot picks up from the free end of the rope
+# - Hybrid solver coupling: Featherstone for robot, VBD for rope
+#
+# The simulation uses meter scale for consistency with the Franka URDF.
+#
+# Command: python -m newton.examples.cable.example_franka_rope_plasticity
+#
+###########################################################################
+
+from __future__ import annotations
+
+import numpy as np
+import warp as wp
+
+import newton
+import newton.examples
+import newton.utils
+from newton import Model, ModelBuilder, State, eval_fk
+from newton.math import transform_twist
+from newton.solvers import SolverFeatherstone, SolverVBD
+
+# @wp.kernel
+# def scale_positions(src: wp.array(dtype=wp.vec3), scale: float, dst: wp.array(dtype=wp.vec3)):
+#     i = wp.tid()
+#     dst[i] = src[i] * scale
+
+
+# @wp.kernel
+# def scale_body_transforms(src: wp.array(dtype=wp.transform), scale: float, dst: wp.array(dtype=wp.transform)):
+#     i = wp.tid()
+#     p = wp.transform_get_translation(src[i])
+#     q = wp.transform_get_rotation(src[i])
+#     dst[i] = wp.transform(p * scale, q)
+
+
+@wp.kernel
+def compute_ee_delta(
+    body_q: wp.array(dtype=wp.transform),
+    offset: wp.transform,
+    body_id: int,
+    target: wp.transform,
+    ee_delta: wp.array(dtype=wp.spatial_vector),
+):
+    tf = body_q[body_id] * offset
+    pos = wp.transform_get_translation(tf)
+    pos_des = wp.transform_get_translation(target)
+    pos_diff = pos_des - pos
+    rot = wp.transform_get_rotation(tf)
+    rot_des = wp.transform_get_rotation(target)
+    ang_diff = rot_des * wp.quat_inverse(rot)
+    ee_delta[0] = wp.spatial_vector(pos_diff[0], pos_diff[1], pos_diff[2], ang_diff[0], ang_diff[1], ang_diff[2])
+
+
+def compute_body_jacobian(
+    model: Model,
+    joint_q: wp.array,
+    joint_qd: wp.array,
+    body_id: int | str,  # Can be either body index or body name
+    offset: wp.transform | None = None,
+    velocity: bool = True,
+    include_rotation: bool = False,
+):
+    if isinstance(body_id, str):
+        body_id = model.body_name.get(body_id)
+    if offset is None:
+        offset = wp.transform_identity()
+
+    joint_q.requires_grad = True
+    joint_qd.requires_grad = True
+
+    if velocity:
+
+        @wp.kernel
+        def compute_body_out(body_qd: wp.array(dtype=wp.spatial_vector), body_out: wp.array(dtype=float)):
+            mv = transform_twist(offset, body_qd[body_id])
+            if wp.static(include_rotation):
+                for i in range(6):
+                    body_out[i] = mv[i]
+            else:
+                for i in range(3):
+                    body_out[i] = mv[3 + i]
+
+        in_dim = model.joint_dof_count
+        out_dim = 6 if include_rotation else 3
+    else:
+
+        @wp.kernel
+        def compute_body_out(body_q: wp.array(dtype=wp.transform), body_out: wp.array(dtype=float)):
+            tf = body_q[body_id] * offset
+            if wp.static(include_rotation):
+                for i in range(7):
+                    body_out[i] = tf[i]
+            else:
+                for i in range(3):
+                    body_out[i] = tf[i]
+
+        in_dim = model.joint_coord_count
+        out_dim = 7 if include_rotation else 3
+
+    out_state = model.state(requires_grad=True)
+    body_out = wp.empty(out_dim, dtype=float, requires_grad=True)
+    tape = wp.Tape()
+    with tape:
+        eval_fk(model, joint_q, joint_qd, out_state)
+        wp.launch(compute_body_out, 1, inputs=[out_state.body_qd if velocity else out_state.body_q], outputs=[body_out])
+
+    def onehot(i):
+        x = np.zeros(out_dim, dtype=np.float32)
+        x[i] = 1.0
+        return wp.array(x)
+
+    J = np.empty((out_dim, in_dim), dtype=wp.float32)
+    for i in range(out_dim):
+        tape.backward(grads={body_out: onehot(i)})
+        J[i] = joint_qd.grad.numpy() if velocity else joint_q.grad.numpy()
+        tape.zero()
+    return J.astype(np.float32)
+
+
+class Example:
+    def __init__(self, viewer, args=None):
+        # Simulation parameters (meter scale)
+        self.add_rod = True
+        self.add_robot = True
+        self.sim_substeps = 10
+        # Mixed rigid/rope mode is sensitive to stale contact/history data.
+        # Keep this at 1 so contact geometry and AVBD warmstart state are refreshed
+        # every substep.
+        self.update_step_interval = 1
+        self.iterations = 8
+        self.fps = 30
+        self.frame_dt = 1 / self.fps
+        self.sim_dt = self.frame_dt / self.sim_substeps
+        self.sim_time = 0.0
+
+        # Rope parameters (30 capsules, meter scale)
+        self.num_segments = 30
+        self.segment_length = 0.01
+        self.rope_radius = 0.004
+        self.rope_mass = 0.001
+
+        # Elasticity parameters
+        self.stretch_stiffness = 1.0e6
+        self.stretch_damping = 1.0e-2
+        self.bend_stiffness = 0.5
+        self.bend_damping = 1.0e-3
+
+        # Plasticity parameters for L-shape at joint 10
+        self.enable_plasticity = True
+        self.yield_bend = 0.5
+
+        # Contact parameters
+        self.rope_body_contact_margin = 0.004
+        self.soft_contact_ke = 100
+        self.soft_contact_kd = 2e-3
+        self.robot_friction = 2.0
+        self.finger_friction = 20.0
+        self.table_friction = 0.5
+        self.rope_friction = 3.0
+        self.env_contact_ke = 2.0e4
+        self.robot_contact_ke = 1.0e5
+        self.finger_contact_ke = 2.0e6
+        self.rope_contact_ke = 2.0e5
+        self.rigid_contact_kd = 1.0e-2
+        self.finger_contact_margin = 3.5e-3
+        self.rope_contact_margin_extra = 2.0e-3
+        self.add_ground = True
+        self.enable_collision = True
+
+        self.scene = ModelBuilder(gravity=-9.81)
+        self.viewer = viewer
+        self.args = args
+        self.robot_body_count = 0
+        self.robot_joint_count = 0
+        self.robot_joint_coord_count = 0
+        self.robot_joint_dof_count = 0
+        self.robot_articulation_count = 0
+
+        if self.add_robot:
+            franka = ModelBuilder()
+            self.create_articulation(franka)
+
+            self.scene.add_world(franka)
+            self.robot_body_count = franka.body_count
+            self.robot_joint_count = franka.joint_count
+            self.robot_joint_coord_count = franka.joint_coord_count
+            self.robot_joint_dof_count = franka.joint_dof_count
+            self.robot_articulation_count = franka.articulation_count
+
+        # Register VBD custom joint attributes before authoring cable-specific
+        # fields such as `yield_bend` in add_rod().
+        if self.add_rod and self.enable_plasticity:
+            SolverVBD.register_custom_attributes(self.scene)
+
+        # Add table (meter scale)
+        self.scene.add_shape_box(
+            -1,
+            wp.transform(
+                wp.vec3(0.0, -0.5, 0.2),
+                wp.quat_identity(),
+            ),
+            hx=0.4,
+            hy=0.4,
+            hz=0.1,
+        )
+
+        # Add rope using VBD
+        if self.add_rod:
+            self.create_rope(self.scene)
+
+        self.scene.color()
+
+        if self.add_ground:
+            self.scene.add_ground_plane()
+
+        # Finalize model
+        self.model = self.scene.finalize(requires_grad=False)
+
+        # Contact parameters
+        self.model.soft_contact_ke = self.soft_contact_ke
+        self.model.soft_contact_kd = self.soft_contact_kd
+        self.model.soft_contact_mu = 0.5
+        self.model.soft_contact_kf = 1.0e3
+        self.model.soft_contact_radius = 0.002
+        self.model.soft_contact_margin = self.rope_body_contact_margin
+        self._configure_rigid_contact_materials()
+
+        # Cache full model dimensions; robot solve temporarily narrows these ranges
+        # to the robot articulation so Featherstone never sees CABLE joints.
+        self.full_body_count = self.model.body_count
+        self.full_joint_count = self.model.joint_count
+        self.full_joint_coord_count = self.model.joint_coord_count
+        self.full_joint_dof_count = self.model.joint_dof_count
+        self.full_articulation_count = self.model.articulation_count
+
+        self.state_0 = self.model.state()
+        self.state_1 = self.model.state()
+        self.control = self.model.control()
+        self.target_joint_qd = None
+
+        # Explicit collision pipeline for rope-body contacts with custom margin
+        self.collision_pipeline = newton.CollisionPipeline(
+            self.model,
+            soft_contact_margin=self.rope_body_contact_margin,
+        )
+        self.contacts = self.collision_pipeline.contacts()
+
+        self.sim_time = 0.0
+        self.graph = None
+        self.enable_state_monitor = True
+        self.monitor_step_index = 0
+        self.monitor_path = "particle_state_log.txt"
+        self.rope_body_mask = np.zeros(self.model.body_count, dtype=bool)
+        self.rope_body_mask[np.asarray(self.rope_bodies, dtype=np.int32)] = True
+        self.monitor_file = open(self.monitor_path, "w", encoding="utf-8", buffering=1)
+        self.monitor_prev_linear_vel = None
+        self.monitor_file.write(
+            "# type,step,sim_time_s,substep,particle_local_id,body_id,px,py,pz,vx,vy,vz,wx,wy,wz,speed,accel,"
+            "contacts,robot_rope_contacts,rope_rope_contacts,rope_env_contacts,max_body_contacts,"
+            "overflow_body_count,max_contact_penalty_k,max_normal_force_n,max_tangential_force_n,"
+            "max_robot_rope_normal_force_n,max_robot_rope_tangential_force_n\n"
+        )
+
+        self.robot_solver = None
+
+        if self.add_robot:
+            # Single-model dual-solver setup: Featherstone drives the robot
+            # articulation directly on the coupled model.
+            self.target_joint_qd = wp.zeros_like(self.state_0.joint_qd)
+            self.robot_solver = SolverFeatherstone(self.model, update_mass_matrix_interval=self.sim_substeps)
+            self.set_up_control()
+
+        if self.add_robot and self.robot_body_count > 0:
+            # Robot pose comes from Featherstone; keep robot bodies kinematic in VBD.
+            body_flags = self.model.body_flags.numpy()
+            body_flags[: self.robot_body_count] = body_flags[: self.robot_body_count] | int(newton.BodyFlags.KINEMATIC)
+            self.model.body_flags.assign(body_flags)
+
+        # Gravity arrays for switching between robot-only and rope-coupled passes.
+        # gravity arrays for swapping during simulation
+        self.gravity_zero = wp.zeros(1, dtype=wp.vec3)
+        # gravity in m/s² (meter scale)
+        self.gravity_earth = wp.array(wp.vec3(0.0, 0.0, -9.81), dtype=wp.vec3)
+
+        # Create VBD solver for rope cable dynamics (robot bodies are kinematic)
+        self.rope_solver = SolverVBD(
+            self.model,
+            iterations=self.iterations,
+            friction_epsilon=5.0e-4,
+            integrate_with_external_rigid_solver=True,
+            rigid_contact_k_start=8.0e4,
+            rigid_avbd_beta=3.0e5,
+            rigid_body_contact_buffer_size=1024,
+            rigid_body_particle_contact_buffer_size=2048,
+            rigid_enable_yield_plasticity=self.enable_plasticity,
+        )
+
+        # Set yield threshold
+        if self.enable_plasticity:
+            self.rope_solver.set_cable_yield_plasticity_parameters(self.yield_bend, self.model)
+
+        # Apply initial plastic deformation to create L-shape at joint 10
+        self.apply_initial_plastic_bend()
+
+        # Attach model to viewer
+        self.viewer.set_model(self.model)
+
+        # CUDA graph capture
+        if wp.get_device().is_cuda and not self.enable_state_monitor:
+            self.capture()
+
+    def create_rope(self, scene: ModelBuilder):
+        """Create a rope using VBD (rigid bodies connected by cable joints)."""
+        rope_length = self.num_segments * self.segment_length
+        start_pos = wp.vec3(0.0, -0.4, 0.31)
+        direction = wp.vec3(1.0, 0.0, 0.0)
+
+        points, quats = newton.utils.create_straight_cable_points_and_quaternions(
+            start=start_pos,
+            direction=direction,
+            length=rope_length,
+            num_segments=self.num_segments,
+        )
+
+        # Create rope with per-joint plasticity at joint 10 (between bodies 10 and 11)
+        # yield_bend_per_joint uses local joint indexing (0-based)
+        if self.enable_plasticity:
+            # Set high yield threshold (infinite) for all joints, then override for joint 10
+            # This makes joint 10 the only plastic joint in the rope
+            self.rope_bodies, self.rope_joints = scene.add_rod(
+                positions=points,
+                quaternions=quats,
+                radius=self.rope_radius,
+                cfg=None,
+                stretch_stiffness=self.stretch_stiffness,
+                stretch_damping=self.stretch_damping,
+                bend_stiffness=self.bend_stiffness,
+                bend_damping=self.bend_damping,
+                yield_bend=0.0 if self.enable_plasticity else None,  # 0.0 = infinite threshold (no plasticity)
+                yield_bend_per_joint={10: self.yield_bend} if self.enable_plasticity else None,
+                label="rope",
+                wrap_in_articulation=True,
+            )
+        else:
+            self.rope_bodies, self.rope_joints = scene.add_rod(
+                positions=points,
+                quaternions=quats,
+                radius=self.rope_radius,
+                cfg=None,
+                stretch_stiffness=self.stretch_stiffness,
+                stretch_damping=self.stretch_damping,
+                bend_stiffness=self.bend_stiffness,
+                bend_damping=self.bend_damping,
+                yield_bend=None,
+                label="rope",
+                wrap_in_articulation=True,
+            )
+
+        rope_body_set = set(self.rope_bodies)
+        rope_shape_ids = [shape_id for shape_id, body_id in enumerate(scene.shape_body) if body_id in rope_body_set]
+
+        for i, shape_i in enumerate(rope_shape_ids):
+            for shape_j in rope_shape_ids[i + 1 :]:
+                scene.add_shape_collision_filter_pair(shape_i, shape_j)
+
+        # Set body properties
+        for body_id in self.rope_bodies:
+            scene.body_mass[body_id] = self.rope_mass
+            r = self.rope_radius
+            L = self.segment_length
+            I_xx = I_yy = self.rope_mass * (3.0 * r**2 + L**2) / 12.0
+            I_zz = self.rope_mass * r**2 / 2.0
+            scene.body_inertia[body_id] = wp.mat33(I_xx, 0.0, 0.0, 0.0, I_yy, 0.0, 0.0, 0.0, I_zz)
+
+        print(f"Created rope with {len(self.rope_bodies)} bodies and {len(self.rope_joints)} joints")
+
+    def _configure_rigid_contact_materials(self):
+        """Configure per-shape rigid contact material parameters for grasping."""
+        shape_body = self.model.shape_body.numpy()
+        shape_mu = self.model.shape_material_mu.numpy()
+        shape_ke = self.model.shape_material_ke.numpy()
+        shape_kd = self.model.shape_material_kd.numpy()
+        shape_kf = self.model.shape_material_kf.numpy()
+        shape_margin = self.model.shape_margin.numpy()
+        shape_gap = self.model.shape_gap.numpy()
+
+        robot_shape_mask = (shape_body >= 0) & (shape_body < self.robot_body_count)
+        rope_body_ids = np.asarray(self.rope_bodies, dtype=np.int32) if self.add_rod else np.zeros(0, dtype=np.int32)
+        rope_shape_mask = np.isin(shape_body, rope_body_ids)
+        static_shape_mask = shape_body < 0
+
+        finger_shape_mask = np.zeros_like(robot_shape_mask)
+        if self.add_robot and self.robot_body_count >= 2:
+            finger_body_ids = np.asarray([self.robot_body_count - 2, self.robot_body_count - 1], dtype=np.int32)
+            finger_shape_mask = np.isin(shape_body, finger_body_ids)
+
+        # Baseline environment contact.
+        shape_mu.fill(self.table_friction)
+        shape_ke.fill(self.env_contact_ke)
+        shape_kd.fill(self.rigid_contact_kd)
+        shape_kf.fill(1.0e3)
+        shape_margin.fill(0.0)
+
+        # Robot links and rope.
+        shape_mu[robot_shape_mask] = self.robot_friction
+        shape_ke[robot_shape_mask] = self.robot_contact_ke
+
+        shape_mu[rope_shape_mask] = self.rope_friction
+        shape_ke[rope_shape_mask] = self.rope_contact_ke
+        shape_margin[rope_shape_mask] = self.rope_contact_margin_extra
+
+        # Finger pads: highest friction/stiffness + extra contact shell.
+        shape_mu[finger_shape_mask] = self.finger_friction
+        shape_ke[finger_shape_mask] = self.finger_contact_ke
+        shape_margin[finger_shape_mask] = self.finger_contact_margin
+
+        # Keep narrow-phase candidate distance tight around interacting geometry.
+        interaction_mask = robot_shape_mask | rope_shape_mask
+        shape_gap[interaction_mask] = self.rope_body_contact_margin
+        shape_gap[static_shape_mask] = np.maximum(shape_gap[static_shape_mask], self.rope_body_contact_margin)
+
+        self.model.shape_material_mu.assign(shape_mu)
+        self.model.shape_material_ke.assign(shape_ke)
+        self.model.shape_material_kd.assign(shape_kd)
+        self.model.shape_material_kf.assign(shape_kf)
+        self.model.shape_margin.assign(shape_margin)
+        self.model.shape_gap.assign(shape_gap)
+
+    def apply_initial_plastic_bend(self):
+        """Apply initial plastic deformation to create L-shape at joint 10."""
+        if not self.enable_plasticity or not self.add_rod:
+            return
+
+        # 11th rope joint in rope-local indexing.
+        l_shaped_joint_local_idx = 10
+        l_shaped_joint_idx = self.rope_joints[l_shaped_joint_local_idx]
+
+        # Set plastic curvature: 90 degrees around Z-axis
+        plastic_kappa_value = (0.0, 0.0, float(np.pi / 2))
+
+        # Use the public API to set plastic curvature on the global joint index.
+        self.rope_solver.set_joint_plastic_curvature(
+            joint_index=l_shaped_joint_idx,
+            kappa_plastic=plastic_kappa_value,
+        )
+
+        print(
+            f"Applied initial plastic bend: {np.pi / 2:.2f} rad (90 deg) around Z-axis at rope joint "
+            f"{l_shaped_joint_local_idx} (global {l_shaped_joint_idx})"
+        )
+
+        # Update body_q to reflect the L-shape
+        l_shaped_rotation = wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), np.pi / 2)
+        body_q_np = self.model.body_q.numpy()
+
+        # The joint between bodies 10 and 11 is anchored at body 11's start point.
+        # Rotate the downstream chain around this shared anchor so the joint stays connected.
+        body_11_idx = self.rope_bodies[11]
+        joint_anchor_pos = body_q_np[body_11_idx][:3]
+
+        # Rotate all bodies after joint 10 (bodies 11-39) around the shared joint anchor.
+        for i in range(11, len(self.rope_bodies)):
+            body_idx = self.rope_bodies[i]
+            original_transform = body_q_np[body_idx]
+            original_pos = original_transform[:3]
+            original_rot = wp.quat(
+                float(original_transform[3]),
+                float(original_transform[4]),
+                float(original_transform[5]),
+                float(original_transform[6]),
+            )
+
+            rel_pos = original_pos - joint_anchor_pos
+
+            # Rotate relative position by 90 degrees around Z
+            rotated_rel_x = -rel_pos[1]
+            rotated_rel_y = rel_pos[0]
+            rotated_rel_z = rel_pos[2]
+
+            new_pos = np.array(
+                [
+                    joint_anchor_pos[0] + rotated_rel_x,
+                    joint_anchor_pos[1] + rotated_rel_y,
+                    joint_anchor_pos[2] + rotated_rel_z,
+                ],
+                dtype=np.float32,
+            )
+
+            new_rot = wp.mul(l_shaped_rotation, original_rot)
+
+            body_q_np[body_idx] = np.array(
+                [new_pos[0], new_pos[1], new_pos[2], new_rot[0], new_rot[1], new_rot[2], new_rot[3]],
+                dtype=np.float32,
+            )
+
+        self.model.body_q.assign(body_q_np)
+        self.state_0.body_q.assign(body_q_np)
+        self.state_1.body_q.assign(body_q_np)
+        print("Updated body_q for L-shape configuration")
+
+    def set_up_control(self):
+        out_dim = 6
+        in_dim = self.model.joint_dof_count
+
+        def onehot(i, out_dim):
+            x = wp.array([1.0 if j == i else 0.0 for j in range(out_dim)], dtype=float)
+            return x
+
+        self.Jacobian_one_hots = [onehot(i, out_dim) for i in range(out_dim)]
+
+        @wp.kernel
+        def compute_body_out(body_qd: wp.array(dtype=wp.spatial_vector), body_out: wp.array(dtype=float)):
+            mv = transform_twist(wp.static(self.endeffector_offset), body_qd[wp.static(self.endeffector_id)])
+            for i in range(6):
+                body_out[i] = mv[i]
+
+        self.compute_body_out_kernel = compute_body_out
+        self.temp_state_for_jacobian = self.model.state(requires_grad=True)
+
+        self.body_out = wp.empty(out_dim, dtype=float, requires_grad=True)
+
+        self.J_flat = wp.empty(out_dim * in_dim, dtype=float)
+        self.ee_delta = wp.empty(1, dtype=wp.spatial_vector)
+        self.initial_pose = self.model.joint_q.numpy()[: self.robot_joint_coord_count].copy()
+
+    def capture(self):
+        if self.enable_state_monitor:
+            self.graph = None
+            return
+        with wp.ScopedCapture() as capture:
+            self.simulate()
+        self.graph = capture.graph
+
+    def create_articulation(self, scene):
+        asset_path = newton.utils.download_asset("franka_emika_panda")
+
+        scene.add_urdf(
+            str(asset_path / "urdf" / "fr3_franka_hand.urdf"),
+            xform=wp.transform(
+                (-0.5, -0.5, -0.1),
+                wp.quat_identity(),
+            ),
+            floating=False,
+            scale=1,  # Units: meters
+            enable_self_collisions=False,
+            collapse_fixed_joints=True,
+            force_show_colliders=False,
+        )
+        # Keep consistent with rope_franka: control the wrist link (fr3_link7).
+        # This must be captured before rope bodies are appended to the scene.
+        self.endeffector_id = scene.body_count - 3
+
+        # Seed joints to match rope_franka reference pose
+        initial_joints = [0.0, 0.0, 0.0, -1.59695, 0.0, 2.5307, 0.0]
+        scene.joint_q[:7] = initial_joints
+
+        # Target position for rope end pickup (meter scale)
+        target_x = 0.0302
+        target_y = -0.4999
+        target_z = 0.2700
+        # Gripper settings
+        clamp_open = 0.08
+        clamp_close = 0.001
+        # Key poses for rope pickup from FREE END
+        self.robot_key_poses = np.array(
+            [
+                # [duration, x, y, z, qw, qx, qy, qz, gripper]
+                [3.0, target_x, target_y + 0.1, target_z + 0.25, 1, 0, 0, 0, clamp_open],
+                [2.0, target_x, target_y + 0.1, target_z + 0.03, 1, 0, 0, 0, clamp_open],
+                [2.0, target_x, target_y + 0.1, target_z + 0.03, 1, 0, 0, 0, clamp_open],
+                [6.0, target_x, target_y + 0.1, target_z + 0.03, 1, 0, 0, 0, clamp_close],
+                [3.0, target_x, target_y + 0.1, target_z + 0.4, 1, 0, 0, 0, clamp_close],
+                [3.0, 0.25, target_y + 0.3, target_z + 0.4, 1, 0, 0, 0, clamp_close],
+                [2.0, 0.25, target_y + 0.3, target_z + 0.4, 1, 0, 0, 0, clamp_open],
+            ],
+            dtype=np.float32,
+        )
+
+        self.targets = self.robot_key_poses[:, 1:]
+        self.transition_duration = self.robot_key_poses[:, 0]
+        self.target = self.targets[0]
+
+        self.robot_key_poses_time = np.cumsum(self.robot_key_poses[:, 0])
+        self.endeffector_offset = wp.transform(
+            [0.0, 0.0, 0.22],
+            wp.quat_identity(),
+        )
+
+    def compute_body_jacobian(
+        self,
+        model: Model,
+        joint_q: wp.array,
+        joint_qd: wp.array,
+        include_rotation: bool = False,
+    ):
+        joint_q.requires_grad = True
+        joint_qd.requires_grad = True
+
+        in_dim = model.joint_dof_count
+        out_dim = 6 if include_rotation else 3
+
+        tape = wp.Tape()
+        with tape:
+            eval_fk(model, joint_q, joint_qd, self.temp_state_for_jacobian)
+            wp.launch(
+                self.compute_body_out_kernel, 1, inputs=[self.temp_state_for_jacobian.body_qd], outputs=[self.body_out]
+            )
+
+        for i in range(out_dim):
+            tape.backward(grads={self.body_out: self.Jacobian_one_hots[i]})
+            wp.copy(self.J_flat[i * in_dim : (i + 1) * in_dim], joint_qd.grad)
+            tape.zero()
+
+    def generate_control_joint_qd(
+        self,
+        state_in: State,
+    ):
+        # After the key poses sequence ends, hold position with zero velocity
+        if self.sim_time >= self.robot_key_poses_time[-1]:
+            self.target_joint_qd.zero_()
+            return
+
+        current_interval = np.searchsorted(self.robot_key_poses_time, self.sim_time)
+        self.target = self.targets[current_interval]
+
+        include_rotation = True
+
+        wp.launch(
+            compute_ee_delta,
+            dim=1,
+            inputs=[
+                state_in.body_q,
+                self.endeffector_offset,
+                self.endeffector_id,
+                wp.transform(*self.target[:7]),
+            ],
+            outputs=[self.ee_delta],
+        )
+
+        self.compute_body_jacobian(
+            self.model,
+            state_in.joint_q,
+            state_in.joint_qd,
+            include_rotation=include_rotation,
+        )
+        J_full = self.J_flat.numpy().reshape(-1, self.model.joint_dof_count)
+        J = J_full[:, : self.robot_joint_dof_count]
+        delta_target = self.ee_delta.numpy()[0]
+        J_inv = np.linalg.pinv(J)
+
+        I = np.eye(J.shape[1], dtype=np.float32)
+        N = I - J_inv @ J
+
+        q = state_in.joint_q.numpy()[: self.robot_joint_coord_count]
+
+        q_des = q.copy()
+        q_des[1:] = self.initial_pose[1:]
+
+        K_null = 1.0
+        delta_q_null = K_null * (q_des - q)
+
+        delta_q = J_inv @ delta_target + N @ delta_q_null
+
+        # Apply gripper finger control
+        delta_q[-2] = self.target[-1] * 0.5 - q[-2]
+        delta_q[-1] = self.target[-1] * 0.5 - q[-1]
+
+        target_joint_qd = np.zeros(self.model.joint_dof_count, dtype=np.float32)
+        target_joint_qd[: self.robot_joint_dof_count] = delta_q
+        self.target_joint_qd.assign(target_joint_qd)
+
+    def step(self):
+        if self.add_robot:
+            self.generate_control_joint_qd(self.state_0)
+        if self.graph is not None:
+            wp.capture_launch(self.graph)
+        else:
+            self.simulate()
+
+        self.sim_time += self.frame_dt
+
+    def simulate(self):
+        for substep in range(self.sim_substeps):
+            self.state_0.clear_forces()
+            self.state_1.clear_forces()
+
+            # Start from previous full state; state_1 will be updated to current
+            # external-rigid snapshot before VBD.
+            self.state_1.body_q.assign(self.state_0.body_q)
+            self.state_1.body_qd.assign(self.state_0.body_qd)
+            self.state_1.joint_q.assign(self.state_0.joint_q)
+            self.state_1.joint_qd.assign(self.state_0.joint_qd)
+
+            # apply forces to the model for picking, wind, etc
+            self.viewer.apply_forces(self.state_0)
+
+            if self.add_robot:
+                # Featherstone does not support CABLE joints, so temporarily narrow
+                # model dimensions to robot articulation ranges.
+                self.model.gravity.assign(self.gravity_zero)
+                self.model.shape_contact_pair_count = 0
+                self.model.body_count = self.robot_body_count
+                self.model.joint_count = self.robot_joint_count
+                self.model.joint_coord_count = self.robot_joint_coord_count
+                self.model.joint_dof_count = self.robot_joint_dof_count
+                self.model.articulation_count = self.robot_articulation_count
+
+                self.state_0.joint_qd.assign(self.target_joint_qd)
+                try:
+                    self.robot_solver.step(self.state_0, self.state_1, self.control, None, self.sim_dt)
+                finally:
+                    self.model.body_count = self.full_body_count
+                    self.model.joint_count = self.full_joint_count
+                    self.model.joint_coord_count = self.full_joint_coord_count
+                    self.model.joint_dof_count = self.full_joint_dof_count
+                    self.model.articulation_count = self.full_articulation_count
+                    self.model.gravity.assign(self.gravity_earth)
+
+            # Refresh rigid history (used by AVBD friction/plasticity terms) and
+            # contact manifold on a configurable cadence to avoid stale-history spikes.
+            update_step_history = (substep % self.update_step_interval) == 0
+            if update_step_history:
+                # Build contacts on the current external-rigid snapshot.
+                self.collision_pipeline.collide(self.state_1, self.contacts)
+
+            if self.add_rod:
+                self.rope_solver.set_rigid_history_update(update_step_history)
+                self.rope_solver.step(self.state_0, self.state_1, self.control, self.contacts, self.sim_dt)
+                self.log_rope_particle_state(self.state_1, substep)
+
+            self.state_0, self.state_1 = self.state_1, self.state_0
+
+            self.sim_time += self.sim_dt
+
+    def log_rope_particle_state(self, state: State, substep: int):
+        """Log rope segment positions and velocities to a text file for spike diagnosis."""
+        if self.monitor_file is None or not self.add_rod:
+            return
+
+        body_q_np = state.body_q.numpy()
+        body_qd_np = state.body_qd.numpy()
+        rope_body_ids = np.asarray(self.rope_bodies, dtype=np.int32)
+
+        rope_pos = body_q_np[rope_body_ids, :3]
+        rope_ang_vel = body_qd_np[rope_body_ids, :3]
+        rope_lin_vel = body_qd_np[rope_body_ids, 3:6]
+        rope_speed = np.linalg.norm(rope_lin_vel, axis=1)
+
+        if self.monitor_prev_linear_vel is None:
+            rope_accel = np.zeros_like(rope_lin_vel)
+        else:
+            rope_accel = (rope_lin_vel - self.monitor_prev_linear_vel) / self.sim_dt
+        self.monitor_prev_linear_vel = rope_lin_vel.copy()
+        rope_accel_norm = np.linalg.norm(rope_accel, axis=1)
+
+        contact_count = 0
+        robot_rope_contacts = 0
+        rope_rope_contacts = 0
+        rope_env_contacts = 0
+        robot_rope_mask = np.zeros(0, dtype=bool)
+        if self.contacts is not None and self.contacts.rigid_contact_count is not None:
+            contact_count = int(self.contacts.rigid_contact_count.numpy()[0])
+            if contact_count > 0:
+                shape0 = self.contacts.rigid_contact_shape0.numpy()[:contact_count]
+                shape1 = self.contacts.rigid_contact_shape1.numpy()[:contact_count]
+                shape_body = self.model.shape_body.numpy()
+                body0 = shape_body[shape0]
+                body1 = shape_body[shape1]
+
+                b0_valid = body0 >= 0
+                b1_valid = body1 >= 0
+                b0_rope = np.zeros(contact_count, dtype=bool)
+                b1_rope = np.zeros(contact_count, dtype=bool)
+                b0_robot = np.zeros(contact_count, dtype=bool)
+                b1_robot = np.zeros(contact_count, dtype=bool)
+                b0_rope[b0_valid] = self.rope_body_mask[body0[b0_valid]]
+                b1_rope[b1_valid] = self.rope_body_mask[body1[b1_valid]]
+                if self.robot_body_count > 0:
+                    b0_robot = b0_valid & (body0 < self.robot_body_count)
+                    b1_robot = b1_valid & (body1 < self.robot_body_count)
+
+                robot_rope_mask = (b0_robot & b1_rope) | (b1_robot & b0_rope)
+                robot_rope_contacts = int(np.count_nonzero(robot_rope_mask))
+                rope_rope_contacts = int(np.count_nonzero(b0_rope & b1_rope))
+                rope_env_contacts = int(np.count_nonzero((b0_rope & ~b1_valid) | (b1_rope & ~b0_valid)))
+
+        max_body_contacts = 0
+        overflow_body_count = 0
+        max_contact_penalty_k = 0.0
+        if getattr(self.rope_solver, "body_body_contact_counts", None) is not None:
+            body_contact_counts = self.rope_solver.body_body_contact_counts.numpy()
+            max_body_contacts = int(np.max(body_contact_counts))
+            contact_capacity = int(self.rope_solver.body_body_contact_buffer_pre_alloc)
+            overflow_body_count = int(np.count_nonzero(body_contact_counts > contact_capacity))
+
+        if contact_count > 0 and getattr(self.rope_solver, "body_body_contact_penalty_k", None) is not None:
+            contact_penalty = self.rope_solver.body_body_contact_penalty_k.numpy()[:contact_count]
+            max_contact_penalty_k = float(np.max(contact_penalty))
+
+        max_normal_force = 0.0
+        max_tangential_force = 0.0
+        max_robot_rope_normal_force = 0.0
+        max_robot_rope_tangential_force = 0.0
+        if contact_count > 0:
+            self.rope_solver.collect_rigid_contact_forces(state, self.contacts, self.sim_dt)
+            contact_force = self.contacts.rigid_contact_force.numpy()[:contact_count]
+            contact_normal = self.contacts.rigid_contact_normal.numpy()[:contact_count]
+
+            contact_normal_norm = np.linalg.norm(contact_normal, axis=1, keepdims=True)
+            contact_normal_unit = contact_normal / np.maximum(contact_normal_norm, 1.0e-12)
+            normal_force = np.sum(contact_force * contact_normal_unit, axis=1)
+            tangential_force = contact_force - normal_force[:, None] * contact_normal_unit
+            normal_force_abs = np.abs(normal_force)
+            tangential_force_norm = np.linalg.norm(tangential_force, axis=1)
+
+            max_normal_force = float(np.max(normal_force_abs))
+            max_tangential_force = float(np.max(tangential_force_norm))
+
+            if robot_rope_mask.size == contact_count and np.any(robot_rope_mask):
+                max_robot_rope_normal_force = float(np.max(normal_force_abs[robot_rope_mask]))
+                max_robot_rope_tangential_force = float(np.max(tangential_force_norm[robot_rope_mask]))
+
+        max_speed_idx = int(np.argmax(rope_speed))
+        max_accel_idx = int(np.argmax(rope_accel_norm))
+        self.monitor_file.write(
+            "SUMMARY,"
+            f"{self.monitor_step_index},"
+            f"{self.sim_time:.9f},"
+            f"{substep},"
+            f"{max_speed_idx},"
+            f"{int(rope_body_ids[max_speed_idx])},"
+            "0,0,0,0,0,0,0,0,0,"
+            f"{float(rope_speed[max_speed_idx]):.9f},"
+            f"{float(rope_accel_norm[max_accel_idx]):.9f},"
+            f"{contact_count},"
+            f"{robot_rope_contacts},"
+            f"{rope_rope_contacts},"
+            f"{rope_env_contacts},"
+            f"{max_body_contacts},"
+            f"{overflow_body_count},"
+            f"{max_contact_penalty_k:.9f},"
+            f"{max_normal_force:.9f},"
+            f"{max_tangential_force:.9f},"
+            f"{max_robot_rope_normal_force:.9f},"
+            f"{max_robot_rope_tangential_force:.9f}\n"
+        )
+
+        for local_idx, body_id in enumerate(rope_body_ids):
+            pos = rope_pos[local_idx]
+            lin_vel = rope_lin_vel[local_idx]
+            ang_vel = rope_ang_vel[local_idx]
+            self.monitor_file.write(
+                "PARTICLE,"
+                f"{self.monitor_step_index},"
+                f"{self.sim_time:.9f},"
+                f"{substep},"
+                f"{local_idx},"
+                f"{int(body_id)},"
+                f"{float(pos[0]):.9f},"
+                f"{float(pos[1]):.9f},"
+                f"{float(pos[2]):.9f},"
+                f"{float(lin_vel[0]):.9f},"
+                f"{float(lin_vel[1]):.9f},"
+                f"{float(lin_vel[2]):.9f},"
+                f"{float(ang_vel[0]):.9f},"
+                f"{float(ang_vel[1]):.9f},"
+                f"{float(ang_vel[2]):.9f},"
+                f"{float(rope_speed[local_idx]):.9f},"
+                f"{float(rope_accel_norm[local_idx]):.9f},"
+                f"{contact_count},"
+                f"{robot_rope_contacts},"
+                f"{rope_rope_contacts},"
+                f"{rope_env_contacts},"
+                f"{max_body_contacts},"
+                f"{overflow_body_count},"
+                f"{max_contact_penalty_k:.9f},"
+                f"{max_normal_force:.9f},"
+                f"{max_tangential_force:.9f},"
+                f"{max_robot_rope_normal_force:.9f},"
+                f"{max_robot_rope_tangential_force:.9f}\n"
+            )
+
+        self.monitor_step_index += 1
+
+    def render(self):
+        if self.viewer is None:
+            return
+
+        self.viewer.begin_frame(self.sim_time)
+        self.viewer.log_state(self.state_0)
+        self.viewer.end_frame()
+
+
+if __name__ == "__main__":
+    # Run with the Newton example harness
+    viewer, args = newton.examples.init()
+    example = Example(viewer, args)
+    newton.examples.run(example, args)

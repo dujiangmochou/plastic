@@ -21,7 +21,8 @@
 # apply cyclic loading (load -> hold -> release). The Dahl model captures
 # plastic deformation and hysteresis loops in cable bending behavior,
 # showing realistic memory effects in cable dynamics.
-#
+# python -m newton.examples.cable.example_cable_bundle_hysteresis
+
 ###########################################################################
 
 import numpy as np

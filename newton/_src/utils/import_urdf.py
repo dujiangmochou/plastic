@@ -777,6 +777,8 @@ def parse_urdf(
                 actuator_mode=actuator_mode,
                 limit_lower=lower,
                 limit_upper=upper,
+                limit_ke=1e4,  # Explicit joint limit stiffness
+                limit_kd=1e-2,  # Small Rayleigh damping coefficient for VBD compatibility
                 **joint_params,
             )
         elif joint["type"] == "prismatic":
@@ -786,6 +788,8 @@ def parse_urdf(
                 actuator_mode=actuator_mode,
                 limit_lower=lower * scale,
                 limit_upper=upper * scale,
+                limit_ke=1e4,  # Explicit joint limit stiffness
+                limit_kd=1e-2,  # Small Rayleigh damping coefficient for VBD compatibility
                 **joint_params,
             )
         elif joint["type"] == "fixed":
@@ -813,6 +817,7 @@ def parse_urdf(
                         limit_lower=lower * scale,
                         limit_upper=upper * scale,
                         target_kd=joint_damping,
+                        limit_kd=1e-2,  # Small Rayleigh damping coefficient for VBD compatibility
                         actuator_mode=actuator_mode,
                     ),
                     ModelBuilder.JointDofConfig(
@@ -820,6 +825,7 @@ def parse_urdf(
                         limit_lower=lower * scale,
                         limit_upper=upper * scale,
                         target_kd=joint_damping,
+                        limit_kd=1e-2,  # Small Rayleigh damping coefficient for VBD compatibility
                         actuator_mode=actuator_mode,
                     ),
                 ],

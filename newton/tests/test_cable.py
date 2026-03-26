@@ -3507,6 +3507,75 @@ def _collect_rigid_body_contact_forces_impl(test: unittest.TestCase, device):
     test.assertTrue(np.any(force_norms > 1.0e-8), msg="Expected at least one non-zero rigid contact force")
 
 
+def _external_rigid_solver_cable_joint_solve_impl(test: unittest.TestCase, device):
+    """External-rigid mode should still solve cable joints (including Dahl/yield state)."""
+    builder = newton.ModelBuilder()
+    points, quats = newton.utils.create_straight_cable_points_and_quaternions(
+        start=wp.vec3(0.0, 0.0, 0.2),
+        direction=wp.vec3(1.0, 0.0, 0.0),
+        length=0.4,
+        num_segments=4,
+    )
+    builder.add_rod(
+        positions=points,
+        quaternions=quats,
+        radius=0.01,
+        bend_stiffness=50.0,
+        bend_damping=0.0,
+        stretch_stiffness=1.0e4,
+        stretch_damping=0.0,
+        wrap_in_articulation=True,
+        label="ut_external_cable",
+    )
+    builder.color()
+    model = builder.finalize(device=device)
+
+    solver = newton.solvers.SolverVBD(
+        model,
+        iterations=8,
+        integrate_with_external_rigid_solver=True,
+        rigid_enable_dahl_friction=True,
+        rigid_enable_yield_plasticity=True,
+    )
+
+    test.assertTrue(
+        solver.external_rigid_solver_enable_cable_joint_solve,
+        msg="Expected external cable-joint AVBD solve to be enabled for CABLE joints",
+    )
+    test.assertTrue(hasattr(solver, "joint_sigma_prev"))
+    test.assertTrue(hasattr(solver, "joint_kappa_plastic_prev"))
+
+    state_in = model.state()
+    state_out = model.state()
+    control = model.control()
+
+    # Emulate an external rigid solve result by perturbing one cable child-body orientation.
+    child_body = int(model.joint_child.numpy()[0])
+    body_q_np = state_out.body_q.numpy()
+    qz = wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 0.8)
+    body_q_np[child_body, 3] = qz[0]
+    body_q_np[child_body, 4] = qz[1]
+    body_q_np[child_body, 5] = qz[2]
+    body_q_np[child_body, 6] = qz[3]
+    state_out.body_q.assign(body_q_np)
+
+    q_before = state_out.body_q.numpy().copy()
+    solver.step(state_in, state_out, control, None, 1.0 / 60.0)
+    q_after = state_out.body_q.numpy()
+
+    max_delta = float(np.max(np.abs(q_after - q_before)))
+    test.assertGreater(max_delta, 1.0e-6, msg="Cable AVBD solve should modify external rigid poses in mixed mode")
+
+    kappa_eff = solver.joint_kappa_elastic_effective.numpy()
+    c_fric = solver.joint_C_fric.numpy()
+    sigma_prev = solver.joint_sigma_prev.numpy()
+    test.assertTrue(np.isfinite(kappa_eff).all(), msg="Yield plasticity state contains non-finite values")
+    test.assertTrue(np.isfinite(c_fric).all(), msg="Dahl friction tangent contains non-finite values")
+    test.assertTrue(np.isfinite(sigma_prev).all(), msg="Dahl friction state contains non-finite values")
+    test.assertGreater(float(np.linalg.norm(kappa_eff)), 0.0, msg="Expected non-zero effective elastic curvature")
+    test.assertGreater(float(np.linalg.norm(c_fric)), 0.0, msg="Expected non-zero Dahl friction tangent")
+
+
 def _cable_world_joint_attaches_rod_endpoint_impl(test: unittest.TestCase, device):
     """Cable VBD: joints with parent=-1 (world) should anchor rod start to a fixed world frame.
 
@@ -3947,6 +4016,12 @@ add_function_test(
     TestCable,
     "test_collect_rigid_body_contact_forces",
     _collect_rigid_body_contact_forces_impl,
+    devices=devices,
+)
+add_function_test(
+    TestCable,
+    "test_external_rigid_solver_cable_joint_solve",
+    _external_rigid_solver_cable_joint_solve_impl,
     devices=devices,
 )
 add_function_test(
