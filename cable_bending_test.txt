@@ -1,0 +1,24 @@
+bend test 1
+cable bend stiffness : 0.20
+average force : 30.549N
+
+bend test 2
+cable bend stiffness : 0.35
+average force : 32.327N
+
+bend test 3
+cable bend stiffness : 0.50
+average force : 35.127N
+
+
+stretch test 1
+cable stretch stiffness : 1.0e3
+average force : 16.008N
+
+stretch test 2
+cable stretch stiffness : 5.0e2
+average force : 12.161N
+
+stretch test 3
+cable stretch stiffness : 2.0e2
+average force : 11.391N

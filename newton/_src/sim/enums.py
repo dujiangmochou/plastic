@@ -65,7 +65,7 @@ class JointType(IntEnum):
     """6-DoF joint: Generic joint with up to 3 translational and 3 rotational degrees of freedom."""
 
     CABLE = 7
-    """Cable joint: one linear (stretch) and one angular (isotropic bend/twist) DoF."""
+    """Cable joint: three linear (stretch + 2 shear) and three angular (2 bend + twist) DoFs."""
 
     def dof_count(self, num_axes: int) -> tuple[int, int]:
         """

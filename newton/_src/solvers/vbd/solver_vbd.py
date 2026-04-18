@@ -28,6 +28,7 @@ from ...sim import (
     Model,
     ModelBuilder,
     State,
+    eval_fk,
 )
 from ..flags import SolverNotifyFlags
 from ..solver import SolverBase
@@ -73,6 +74,7 @@ from .rigid_vbd_kernels import (
     build_body_body_contact_lists,  # Body-body (rigid-rigid) contact adjacency
     build_body_particle_contact_lists,  # Body-particle (rigid-particle) soft-contact adjacency
     compute_cable_dahl_parameters,  # Cable bending plasticity
+    compute_joint_drive_torque,  # Per-DOF drive/limit effort estimation
     compute_rigid_contact_forces,
     copy_rigid_body_transforms_back,
     # Pre-iteration kernels (rigid AVBD)
@@ -86,7 +88,7 @@ from .rigid_vbd_kernels import (
     update_duals_joint,  # Cable joints (AVBD penalty update)
     warmstart_body_body_contacts,  # Body-body (rigid-rigid) contacts (penalty warmstart)
     warmstart_body_particle_contacts,  # Body-particle soft contacts (penalty warmstart)
-    warmstart_joints,  # Cable joints (stretch & bend)
+    warmstart_joints,  # Cable joints (stretch/shear/bend/twist)
     # Utility kernels
     set_joint_kappa_plastic_kernel,  # Set plastic curvature for a joint
 )
@@ -145,7 +147,7 @@ class SolverVBD(SolverBase):
           DISTANCE joints are not supported.
         - :attr:`~newton.Model.joint_enabled` is supported for all joint types.
         - :attr:`~newton.Model.joint_target_ke`/:attr:`~newton.Model.joint_target_kd` are supported
-          for REVOLUTE, PRISMATIC, D6 (as drives), and CABLE (as stretch/bend stiffness and damping).
+          for REVOLUTE, PRISMATIC, D6 (as drives), and CABLE (as stretch/shear/bend/twist stiffness and damping).
           VBD interprets ``kd`` as a dimensionless Rayleigh coefficient (``D = kd * ke``).
         - :attr:`~newton.Model.joint_limit_lower`/:attr:`~newton.Model.joint_limit_upper` and
           :attr:`~newton.Model.joint_limit_ke`/:attr:`~newton.Model.joint_limit_kd` are supported
@@ -170,10 +172,9 @@ class SolverVBD(SolverBase):
 
         Call :meth:`newton.ModelBuilder.color` to automatically color both particles and rigid bodies.
 
-        VBD uses ``model.body_q`` as the structural rest pose and reads
-        ``model.joint_q`` for drive/limit rest-angle offsets. The body
-        transforms must match the joint angles at solver creation time
-        (see example below).
+        VBD derives an FK-consistent structural rest pose from
+        ``model.joint_q``/``model.joint_qd`` and uses it for joint
+        constraint linearization and drive/limit rest-angle offsets.
 
     Example
     -------
@@ -382,6 +383,7 @@ class SolverVBD(SolverBase):
 
         # Cached empty arrays for kernels that require wp.array arguments even when counts are zero.
         self._empty_body_q = wp.empty(0, dtype=wp.transform, device=self.device)
+        self.joint_drive_tau = wp.zeros(model.joint_dof_count, dtype=wp.float32, device=self.device)
 
     def _init_particle_system(
         self,
@@ -530,11 +532,13 @@ class SolverVBD(SolverBase):
         # -------------------------------------------------------------
         # Rigid-only AVBD state (used when SolverVBD integrates bodies)
         # -------------------------------------------------------------
+        self.body_q_joint_rest = self._init_joint_rest_body_q()
+
         if model.body_count > 0:
             # State storage (needed for both internal and external rigid solver modes)
             # Initialize to the current poses for the first step to avoid spurious finite-difference
             # velocities/friction impulses.
-            self.body_q_prev = wp.clone(model.body_q).to(self.device)
+            self.body_q_prev = wp.clone(self.body_q_joint_rest).to(self.device)
             self.body_inertia_q = wp.zeros_like(model.body_q, device=self.device)  # inertial target poses for AVBD
 
         # Kinematic body support: create effective inv_mass / inv_inertia arrays
@@ -720,7 +724,7 @@ class SolverVBD(SolverBase):
         """Initialize VBD-owned joint constraint indexing.
 
         VBD stores and adapts penalty stiffness values for *scalar constraint components*:
-          - ``JointType.CABLE``: 2 scalars (stretch/linear, bend/angular)
+          - ``JointType.CABLE``: 6 scalars (stretch, shear1, shear2, bend1, bend2, twist)
           - ``JointType.BALL``: 1 scalar (isotropic linear anchor-coincidence)
           - ``JointType.FIXED``: 2 scalars (isotropic linear anchor-coincidence + isotropic angular)
           - ``JointType.REVOLUTE``: 3 scalars (isotropic linear + 2-DOF perpendicular angular + angular drive/limit)
@@ -729,7 +733,7 @@ class SolverVBD(SolverBase):
           - ``JointType.FREE``: 0 scalars (not a constraint)
 
         Ordering (must match kernel indexing via ``joint_constraint_start``):
-          - ``JointType.CABLE``: [stretch (linear), bend (angular)]
+          - ``JointType.CABLE``: [stretch, shear1, shear2, bend1, bend2, twist]
           - ``JointType.BALL``: [linear]
           - ``JointType.FIXED``: [linear, angular]
           - ``JointType.REVOLUTE``: [linear, angular, ang_drive_limit]
@@ -750,7 +754,12 @@ class SolverVBD(SolverBase):
             dim_np = np.zeros((n_j,), dtype=np.int32)
             for j in range(n_j):
                 if jt[j] == JointType.CABLE:
-                    dim_np[j] = 2
+                    if int(jdof_dim[j, 0]) != 3 or int(jdof_dim[j, 1]) != 3:
+                        raise ValueError(
+                            "SolverVBD _init_joint_constraint_layout: JointType.CABLE requires 3 linear + 3 angular DOFs, "
+                            f"got {int(jdof_dim[j, 0])} linear and {int(jdof_dim[j, 1])} angular DOFs for joint {j}."
+                        )
+                    dim_np[j] = 6  # [stretch, shear1, shear2, bend1, bend2, twist]
                 elif jt[j] == JointType.BALL:
                     dim_np[j] = 1
                 elif jt[j] == JointType.FIXED:
@@ -794,7 +803,7 @@ class SolverVBD(SolverBase):
           - ``kd``: damping coefficient for each solver constraint scalar (stored as ``self.joint_penalty_kd``)
 
         Supported rigid joint constraint types in SolverVBD:
-          - ``JointType.CABLE`` (2 scalars: stretch + bend)
+          - ``JointType.CABLE`` (6 scalars: stretch + 2 shear + 2 bend + twist)
           - ``JointType.BALL`` (1 scalar: isotropic linear anchor-coincidence)
           - ``JointType.FIXED`` (2 scalars: isotropic linear + isotropic angular)
           - ``JointType.REVOLUTE`` (3 scalars: isotropic linear + 2-DOF perpendicular angular + angular drive/limit)
@@ -870,28 +879,34 @@ class SolverVBD(SolverBase):
                 if jt[j] == JointType.CABLE:
                     c0 = int(jc_start[j])
                     dof0 = int(jdofs[j])
-                    # CABLE requires 2 DOF entries in model.joint_target_ke/kd starting at joint_qd_start[j].
-                    if dof0 < 0 or (dof0 + 1) >= len(jtarget_ke) or (dof0 + 1) >= len(jtarget_kd):
+                    dof_dim_lin = int(jdof_dim[j, 0])
+                    dof_dim_ang = int(jdof_dim[j, 1])
+                    if dof_dim_lin != 3 or dof_dim_ang != 3:
+                        raise ValueError(
+                            "SolverVBD _init_joint_penalty_k: JointType.CABLE requires 3 linear + 3 angular DOFs, "
+                            f"got {dof_dim_lin} linear and {dof_dim_ang} angular DOFs for joint {j}."
+                        )
+                    # CABLE requires 6 DOF entries in model.joint_target_ke/kd starting at joint_qd_start[j].
+                    if dof0 < 0 or (dof0 + 5) >= len(jtarget_ke) or (dof0 + 5) >= len(jtarget_kd):
                         raise RuntimeError(
-                            "SolverVBD _init_joint_penalty_k: JointType.CABLE requires 2 DOF entries in "
+                            "SolverVBD _init_joint_penalty_k: JointType.CABLE requires 6 DOF entries in "
                             "model.joint_target_ke/kd starting at joint_qd_start[j]. "
                             f"Got joint_index={j}, joint_qd_start={dof0}, "
                             f"len(joint_target_ke)={len(jtarget_ke)}, len(joint_target_kd)={len(jtarget_kd)}."
                         )
-                    # Constraint 0: cable stretch; constraint 1: cable bend
+                    # Constraint slots: [stretch, shear1, shear2, bend1, bend2, twist]
                     # Caps come from model.joint_target_ke (still model DOF indexed for cable material tuning).
-                    joint_k_max_np[c0] = jtarget_ke[dof0]
-                    joint_k_max_np[c0 + 1] = jtarget_ke[dof0 + 1]
-                    # Per-slot warmstart lower bounds:
-                    # - Use k_start_* as the floor, but clamp to the cap so k_min <= k_max always.
-                    joint_k_min_np[c0] = min(stretch_k, joint_k_max_np[c0])
-                    joint_k_min_np[c0 + 1] = min(bend_k, joint_k_max_np[c0 + 1])
-                    # Initial seed: clamp to cap so k0 <= k_max
-                    joint_k0_np[c0] = min(stretch_k, joint_k_max_np[c0])
-                    joint_k0_np[c0 + 1] = min(bend_k, joint_k_max_np[c0 + 1])
-                    # Damping comes from model.joint_target_kd (still model DOF indexed for cable tuning).
-                    joint_kd_np[c0] = jtarget_kd[dof0]
-                    joint_kd_np[c0 + 1] = jtarget_kd[dof0 + 1]
+                    for i in range(6):
+                        joint_k_max_np[c0 + i] = jtarget_ke[dof0 + i]
+                        # Per-slot warmstart lower bounds:
+                        # - Linear slots (0,1,2): use stretch_k
+                        # - Angular slots (3,4,5): use bend_k
+                        k_floor = stretch_k if i < 3 else bend_k
+                        joint_k_min_np[c0 + i] = min(k_floor, joint_k_max_np[c0 + i])
+                        # Initial seed: clamp to cap so k0 <= k_max
+                        joint_k0_np[c0 + i] = min(k_floor, joint_k_max_np[c0 + i])
+                        # Damping comes from model.joint_target_kd (still model DOF indexed for cable tuning).
+                        joint_kd_np[c0 + i] = jtarget_kd[dof0 + i]
                 elif jt[j] == JointType.BALL:
                     # BALL joints: isotropic linear anchor-coincidence constraint stored as a single scalar.
                     c0 = int(jc_start[j])
@@ -1023,7 +1038,8 @@ class SolverVBD(SolverBase):
         """Compute per-DOF rest-pose joint angles from ``model.joint_q``.
 
         VBD computes angular joint angles via ``kappa`` (rotation vector relative to
-        the rest pose stored in ``model.body_q``). After ``eval_fk(model, ..., model)``,
+        the rest pose stored in ``self.body_q_joint_rest``).
+        After ``eval_fk(model, ..., state)``,
         the rest pose encodes the initial joint configuration, so ``kappa = 0`` at the
         initial angles. Drive targets and limits, however, are specified in absolute
         joint coordinates. This array stores the rest-pose angle offset per DOF so that
@@ -1066,6 +1082,25 @@ class SolverVBD(SolverBase):
                         rest_angle_np[qd_start + lin_count + ai] = float(jq[q_start + lin_count + ai])
 
         return wp.array(rest_angle_np, dtype=float, device=self.device)
+
+    def _init_joint_rest_body_q(self) -> wp.array:
+        """Build FK-consistent body rest transforms for joint constraints.
+
+        Imported articulations can have ``model.body_q`` values that are not
+        kinematically consistent with ``model.joint_q`` until FK is evaluated.
+        AVBD joint kernels use rest body transforms for angular residuals, so
+        this method computes and stores a consistent rest pose once at solver
+        initialization.
+        """
+        if self.model.body_count == 0:
+            return wp.empty(shape=(0,), dtype=wp.transform, device=self.device)
+
+        if self.model.joint_count == 0:
+            return wp.clone(self.model.body_q).to(self.device)
+
+        rest_state = self.model.state(requires_grad=False)
+        eval_fk(self.model, rest_state.joint_q, rest_state.joint_qd, rest_state)
+        return wp.clone(rest_state.body_q).to(self.device)
 
     def _init_dahl_params(self, eps_max_input, tau_input, model):
         """
@@ -1578,6 +1613,10 @@ class SolverVBD(SolverBase):
         """
         self.update_rigid_history = update
 
+    def get_joint_drive_tau(self) -> wp.array:
+        """Returns per-DOF drive/limit generalized effort estimated from AVBD drive terms."""
+        return self.joint_drive_tau
+
     @override
     def step(
         self,
@@ -1621,7 +1660,7 @@ class SolverVBD(SolverBase):
             self._solve_rigid_body_iteration(state_in, state_out, control, contacts, dt)
             self._solve_particle_iteration(state_in, state_out, contacts, dt, iter_num)
 
-        self._finalize_rigid_bodies(state_out, dt)
+        self._finalize_rigid_bodies(state_out, control, dt)
         self._finalize_particles(state_out, dt)
 
     def _penetration_free_truncation(self, particle_q_out=None):
@@ -1931,7 +1970,7 @@ class SolverVBD(SolverBase):
                     self.joint_constraint_start,
                     self.joint_penalty_k_max,
                     self.body_q_prev,  # Use previous body transforms (start of step) for linearization
-                    model.body_q,  # rest body transforms
+                    self.body_q_joint_rest,  # rest body transforms
                     self.joint_sigma_prev,
                     self.joint_kappa_prev,
                     self.joint_dkappa_prev,
@@ -2342,7 +2381,7 @@ class SolverVBD(SolverBase):
                     color_group,
                     state_in.body_q,
                     self.body_q_prev,
-                    model.body_q,
+                    self.body_q_joint_rest,
                     model.body_mass,
                     self.body_inv_mass_effective,
                     model.body_inertia,
@@ -2462,7 +2501,7 @@ class SolverVBD(SolverBase):
                     self.joint_constraint_start,
                     self.joint_penalty_k_max,
                     state_out.body_q,
-                    model.body_q,
+                    self.body_q_joint_rest,
                     self.avbd_beta,
                     self.joint_penalty_k,  # input/output
                     model.joint_dof_dim,
@@ -2616,7 +2655,7 @@ class SolverVBD(SolverBase):
             device=self.device,
         )
 
-    def _finalize_rigid_bodies(self, state_out: State, dt: float):
+    def _finalize_rigid_bodies(self, state_out: State, control: Control, dt: float):
         """Finalize rigid body velocities and Dahl friction state after AVBD iterations (post-iteration phase).
 
         Updates rigid body velocities using BDF1 and updates Dahl hysteresis state for cable bending.
@@ -2626,6 +2665,42 @@ class SolverVBD(SolverBase):
         # Early exit if no rigid bodies
         if model.body_count == 0:
             return
+
+        if model.joint_dof_count > 0:
+            self.joint_drive_tau.zero_()
+            if model.joint_count > 0 and hasattr(self, "joint_constraint_start") and hasattr(self, "joint_penalty_k"):
+                wp.launch(
+                    kernel=compute_joint_drive_torque,
+                    dim=model.joint_count,
+                    inputs=[
+                        dt,
+                        model.joint_type,
+                        model.joint_enabled,
+                        model.joint_parent,
+                        model.joint_child,
+                        model.joint_X_p,
+                        model.joint_X_c,
+                        model.joint_axis,
+                        model.joint_qd_start,
+                        self.joint_constraint_start,
+                        self.joint_penalty_k,
+                        state_out.body_q,
+                        self.body_q_prev,
+                        self.body_q_joint_rest,
+                        model.joint_dof_dim,
+                        self.joint_rest_angle,
+                        model.joint_target_ke,
+                        model.joint_target_kd,
+                        control.joint_target_pos,
+                        control.joint_target_vel,
+                        model.joint_limit_lower,
+                        model.joint_limit_upper,
+                        model.joint_limit_ke,
+                        model.joint_limit_kd,
+                    ],
+                    outputs=[self.joint_drive_tau],
+                    device=self.device,
+                )
 
         # Velocity update (BDF1) after all iterations - only when this solver
         # owns rigid AVBD iterations.
@@ -2657,7 +2732,7 @@ class SolverVBD(SolverBase):
                     self.joint_constraint_start,
                     self.joint_penalty_k_max,
                     state_out.body_q,
-                    model.body_q,
+                    self.body_q_joint_rest,
                     self.joint_dahl_eps_max,
                     self.joint_dahl_tau,
                     self.joint_sigma_prev,  # input/output

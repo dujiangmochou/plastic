@@ -25,7 +25,7 @@
 # - Yield surface plasticity for permanent L-shape deformation
 # - The 11th joint (index 10) has a 90-degree bend around Z-axis
 # - Robot picks up from the free end of the rope
-# - Hybrid solver coupling: Featherstone for robot, VBD for rope
+# - Unified closed-loop coupling: VBD solves robot + rope together
 #
 # The simulation uses meter scale for consistency with the Franka URDF.
 #
@@ -43,9 +43,9 @@ import warp as wp
 import newton
 import newton.examples
 import newton.utils
-from newton import ModelBuilder, State, eval_fk
+from newton import JointTargetMode, ModelBuilder, State, eval_fk, eval_ik
 from newton.math import transform_twist
-from newton.solvers import SolverFeatherstone, SolverVBD
+from newton.solvers import SolverVBD
 
 
 @wp.kernel
@@ -63,6 +63,7 @@ def compute_ee_position_delta(
 
 @dataclass
 class ArmSpec:
+    articulation_id: int
     dof_start: int
     dof_count: int
     coord_start: int
@@ -88,18 +89,21 @@ class Example:
         self.fps = 30
         self.frame_dt = 1 / self.fps
         self.sim_dt = self.frame_dt / self.sim_substeps
-        self.sim_time = 0.0
-
         # Rope parameters (40 capsules, meter scale)
         self.num_segments = 40
         self.segment_length = 0.01
         self.rope_radius = 0.004
         self.rope_mass = 0.001
+        self.rope_visual_color = (0.0, 0.0, 0.0)
+        self.arm_joint_target_ke = 6000.0
+        self.arm_joint_target_damping = 240.0
+        self.gripper_joint_target_ke = 1800.0
+        self.gripper_joint_target_damping = 90.0
 
         # Elasticity parameters
-        self.stretch_stiffness = 1.0e6
+        self.stretch_stiffness = 1.0e1
         self.stretch_damping = 1.0e-2
-        self.bend_stiffness = 0.5
+        self.bend_stiffness = 0.05
         self.bend_damping = 1.0e-3
 
         # Plasticity parameters for L-shape at joint 10
@@ -107,7 +111,7 @@ class Example:
         self.yield_bend = 0.5
 
         # Contact parameters
-        self.rope_body_contact_margin = 0.004
+        self.rope_body_contact_margin = 0.003
         self.soft_contact_ke = 100
         self.soft_contact_kd = 2e-3
         self.robot_friction = 2.0
@@ -116,22 +120,19 @@ class Example:
         self.rope_friction = 3.0
         self.env_contact_ke = 2.0e4
         self.robot_contact_ke = 1.0e5
-        self.finger_contact_ke = 2.0e6
+        self.finger_contact_ke = 6.0e5
         self.rope_contact_ke = 2.0e5
         self.rigid_contact_kd = 1.0e-2
-        self.finger_contact_margin = 3.5e-3
-        self.rope_contact_margin_extra = 2.0e-3
+        self.finger_contact_margin = 1.2e-3
+        self.rope_contact_margin_extra = 1.0e-3
         self.add_ground = True
-        self.enable_collision = True
 
         self.scene = ModelBuilder(gravity=-9.81)
         self.viewer = viewer
-        self.args = args
         self.robot_body_count = 0
-        self.robot_joint_count = 0
         self.robot_joint_coord_count = 0
-        self.robot_joint_dof_count = 0
-        self.robot_articulation_count = 0
+        self.robot_articulation_indices_np = np.zeros(0, dtype=np.int32)
+        self.robot_articulation_indices_wp = None
         self.arm_specs: list[ArmSpec] = []
 
         if self.add_robot:
@@ -153,10 +154,10 @@ class Example:
                 self.arm_specs.append(arm_spec)
 
             self.robot_body_count = self.scene.body_count
-            self.robot_joint_count = self.scene.joint_count
             self.robot_joint_coord_count = self.scene.joint_coord_count
-            self.robot_joint_dof_count = self.scene.joint_dof_count
-            self.robot_articulation_count = self.scene.articulation_count
+            self.robot_articulation_indices_np = np.asarray(
+                [arm_spec.articulation_id for arm_spec in self.arm_specs], dtype=np.int32
+            )
 
         # Register VBD custom joint attributes before authoring cable-specific
         # fields such as `yield_bend` in add_rod().
@@ -170,7 +171,7 @@ class Example:
                 wp.vec3(0.0, -0.5, 0.2),
                 wp.quat_identity(),
             ),
-            hx=0.4,
+            hx=0.15,
             hy=0.4,
             hz=0.1,
         )
@@ -192,30 +193,28 @@ class Example:
         self.model.soft_contact_kd = self.soft_contact_kd
         self.model.soft_contact_mu = 0.5
         self.model.soft_contact_kf = 1.0e3
-        self.model.soft_contact_radius = 0.002
-        self.model.soft_contact_margin = self.rope_body_contact_margin
         self._configure_rigid_contact_materials()
+        self.rope_shape_ids = np.zeros(0, dtype=np.int32)
+        if self.add_rod and len(self.rope_bodies) > 0:
+            shape_body = self.model.shape_body.numpy()
+            rope_body_ids = np.asarray(self.rope_bodies, dtype=np.int32)
+            self.rope_shape_ids = np.flatnonzero(np.isin(shape_body, rope_body_ids)).astype(np.int32, copy=False)
 
-        # Cache full model dimensions; robot solve temporarily narrows these ranges
-        # to the robot articulation so Featherstone never sees CABLE joints.
-        self.full_body_count = self.model.body_count
-        self.full_joint_count = self.model.joint_count
-        self.full_joint_coord_count = self.model.joint_coord_count
-        self.full_joint_dof_count = self.model.joint_dof_count
-        self.full_articulation_count = self.model.articulation_count
+        if self.robot_articulation_indices_np.size > 0:
+            self.robot_articulation_indices_wp = wp.array(
+                self.robot_articulation_indices_np, dtype=wp.int32, device=self.model.device
+            )
 
         self.state_0 = self.model.state()
-        self.state_1 = self.model.state()
         self.control = self.model.control()
-        self.target_joint_qd = None
+        self.target_joint_pos = None
+        self.target_joint_force = None
+        self.joint_limit_lower_np = self.model.joint_limit_lower.numpy().copy()
+        self.joint_limit_upper_np = self.model.joint_limit_upper.numpy().copy()
 
         # Materialize initial articulated poses into body_q/body_qd so the first
         # rendered frame reflects base transforms and initial joint coordinates.
         eval_fk(self.model, self.state_0.joint_q, self.state_0.joint_qd, self.state_0)
-        self.state_1.body_q.assign(self.state_0.body_q)
-        self.state_1.body_qd.assign(self.state_0.body_qd)
-        self.state_1.joint_q.assign(self.state_0.joint_q)
-        self.state_1.joint_qd.assign(self.state_0.joint_qd)
 
         # Explicit collision pipeline for rope-body contacts with custom margin
         self.collision_pipeline = newton.CollisionPipeline(
@@ -240,35 +239,32 @@ class Example:
             "max_robot_rope_normal_force_n,max_robot_rope_tangential_force_n\n"
         )
 
-        self.robot_solver = None
-
         if self.add_robot:
-            # Single-model dual-solver setup: Featherstone drives the robot
-            # articulation directly on the coupled model.
-            self.target_joint_qd = wp.zeros_like(self.state_0.joint_qd)
-            self.robot_solver = SolverFeatherstone(self.model, update_mass_matrix_interval=self.sim_substeps)
+            self.target_joint_pos = wp.zeros_like(self.control.joint_target_pos)
+            self.target_joint_force = wp.zeros_like(self.control.joint_f)
+            self.control.joint_target_pos.assign(self.state_0.joint_q)
+            self.control.joint_f.zero_()
             self.set_up_control()
 
-        if self.add_robot and self.robot_body_count > 0:
-            # Robot pose comes from Featherstone; keep robot bodies kinematic in VBD.
-            body_flags = self.model.body_flags.numpy()
-            body_flags[: self.robot_body_count] = body_flags[: self.robot_body_count] | int(newton.BodyFlags.KINEMATIC)
-            self.model.body_flags.assign(body_flags)
+        self.torque_monitor_file = None
+        self.torque_monitor_step_index = 0
+        self.torque_monitor_path = "robot_joint_torque_log.txt"
+        if self.add_robot and len(self.arm_specs) >= 2:
+            self.torque_monitor_file = open(self.torque_monitor_path, "w", encoding="utf-8", buffering=1)
+            left_cols = ",".join(f"left_tau_{i}" for i in range(self.arm_specs[0].dof_count))
+            right_cols = ",".join(f"right_tau_{i}" for i in range(self.arm_specs[1].dof_count))
+            self.torque_monitor_file.write(
+                f"# step,sim_time_s,substep,left_tau_l2,right_tau_l2,{left_cols},{right_cols}\n"
+            )
 
-        # Gravity arrays for switching between robot-only and rope-coupled passes.
-        # gravity arrays for swapping during simulation
-        self.gravity_zero = wp.zeros(1, dtype=wp.vec3)
-        # gravity in m/s² (meter scale)
-        self.gravity_earth = wp.array(wp.vec3(0.0, 0.0, -9.81), dtype=wp.vec3)
-
-        # Create VBD solver for rope cable dynamics (robot bodies are kinematic)
+        # Unified rigid+rope solve in one AVBD/VBD closed loop.
         self.rope_solver = SolverVBD(
             self.model,
             iterations=self.iterations,
             friction_epsilon=5.0e-4,
-            integrate_with_external_rigid_solver=True,
-            rigid_contact_k_start=8.0e4,
-            rigid_avbd_beta=3.0e5,
+            integrate_with_external_rigid_solver=False,
+            rigid_contact_k_start=1.8e5,
+            rigid_avbd_beta=2.0e5,
             rigid_body_contact_buffer_size=1024,
             rigid_body_particle_contact_buffer_size=2048,
             rigid_enable_yield_plasticity=self.enable_plasticity,
@@ -283,6 +279,10 @@ class Example:
 
         # Attach model to viewer
         self.viewer.set_model(self.model)
+        if self.rope_shape_ids.size > 0:
+            self.viewer.update_shape_colors(
+                {int(shape_id): self.rope_visual_color for shape_id in self.rope_shape_ids.tolist()}
+            )
 
         # CUDA graph capture
         if wp.get_device().is_cuda and not self.enable_state_monitor:
@@ -291,7 +291,7 @@ class Example:
     def create_rope(self, scene: ModelBuilder):
         """Create a rope using VBD (rigid bodies connected by cable joints)."""
         rope_length = self.num_segments * self.segment_length
-        start_pos = wp.vec3(-0.2, -0.4, 0.31)
+        start_pos = wp.vec3(-0.2, -0.4, 0.304)
         direction = wp.vec3(1.0, 0.0, 0.0)
 
         points, quats = newton.utils.create_straight_cable_points_and_quaternions(
@@ -355,40 +355,38 @@ class Example:
 
     def _build_left_key_poses(self) -> np.ndarray:
         clamp_open = 0.08
-        clamp_close = 0.001
+        clamp_close = 0.00
         grasp_x = -0.18
         grasp_y = -0.40
-        grasp_z = 0.282
+        grasp_z = 0.30
         lift_z = 0.44
         return np.array(
             [
                 [2.0, grasp_x, grasp_y, grasp_z + 0.15, clamp_open],
-                [2.0, grasp_x, grasp_y, grasp_z + 0.03, clamp_open],
-                [1.0, grasp_x, grasp_y, grasp_z + 0.01, clamp_open],
-                [2.5, grasp_x, grasp_y, grasp_z + 0.01, clamp_close],
-                [1.0, grasp_x, grasp_y, grasp_z + 0.01, clamp_close],
-                [3.0, grasp_x, grasp_y, lift_z, clamp_close],
-                [3.0, grasp_x + 0.05, grasp_y, lift_z, clamp_close],
+                [1.0, grasp_x, grasp_y, grasp_z , clamp_open],
+                [1.2, grasp_x, grasp_y, grasp_z, clamp_close],
+                [0.8, grasp_x, grasp_y, grasp_z, clamp_close],
+                [2.0, grasp_x, grasp_y, lift_z, clamp_close],
+                [2.0, grasp_x + 0.05, grasp_y, lift_z, clamp_close],
             ],
             dtype=np.float32,
         )
 
     def _build_right_key_poses(self) -> np.ndarray:
         clamp_open = 0.08
-        clamp_close = 0.001
+        clamp_close = 0.00
         grasp_x = 0.18
         grasp_y = -0.40
-        grasp_z = 0.282
+        grasp_z = 0.30
         lift_z = 0.44
         return np.array(
             [
                 [2.0, grasp_x, grasp_y, grasp_z + 0.15, clamp_open],
-                [2.0, grasp_x, grasp_y, grasp_z + 0.03, clamp_open],
-                [1.0, grasp_x, grasp_y, grasp_z + 0.01, clamp_open],
-                [2.5, grasp_x, grasp_y, grasp_z + 0.01, clamp_close],
-                [1.0, grasp_x, grasp_y, grasp_z + 0.01, clamp_close],
-                [3.0, grasp_x, grasp_y, lift_z, clamp_close],
-                [3.0, grasp_x - 0.05, grasp_y, lift_z, clamp_close],
+                [1.0, grasp_x, grasp_y, grasp_z, clamp_open],
+                [1.2, grasp_x, grasp_y, grasp_z, clamp_close],
+                [0.8, grasp_x, grasp_y, grasp_z, clamp_close],
+                [2.0, grasp_x, grasp_y, lift_z, clamp_close],
+                [2.0, grasp_x - 0.05, grasp_y, lift_z, clamp_close],
             ],
             dtype=np.float32,
         )
@@ -428,11 +426,34 @@ class Example:
             force_show_colliders=False,
         )
         robot_builder.joint_q[:7] = initial_joint_q
+        if robot_builder.joint_coord_count > 8:
+            robot_builder.joint_q[7] = 0.04
+            robot_builder.joint_q[8] = 0.04
+
+        robot_builder.joint_target_pos[: robot_builder.joint_coord_count] = robot_builder.joint_q[
+            : robot_builder.joint_coord_count
+        ]
+        for dof_idx in range(robot_builder.joint_dof_count):
+            is_gripper = dof_idx >= 7
+            # Featherstone uses `kd` directly as damping; VBD uses Rayleigh form `D = kd * ke`.
+            # Map legacy Featherstone-like gains to VBD-compatible kd to avoid over-damped instability.
+            target_ke = self.gripper_joint_target_ke if is_gripper else self.arm_joint_target_ke
+            target_kd_featherstone = (
+                self.gripper_joint_target_damping if is_gripper else self.arm_joint_target_damping
+            )
+            target_kd_vbd = target_kd_featherstone / max(target_ke, 1.0e-6)
+            robot_builder.joint_target_ke[dof_idx] = target_ke
+            robot_builder.joint_target_kd[dof_idx] = target_kd_vbd
+            # VBD treats limit_kd as Rayleigh coefficient as well; keep it small for stability.
+            if dof_idx < len(robot_builder.joint_limit_kd):
+                robot_builder.joint_limit_kd[dof_idx] = min(float(robot_builder.joint_limit_kd[dof_idx]), 1.0e-3)
+            robot_builder.joint_target_mode[dof_idx] = int(JointTargetMode.POSITION)
 
         ee_local_id = robot_builder.body_count - 3
         body_start = scene.body_count
         dof_start = scene.joint_dof_count
         coord_start = scene.joint_coord_count
+        articulation_start = scene.articulation_count
 
         # Keep both robots in the same physics world so visual pose matches
         # contact geometry with the rope/table.
@@ -443,6 +464,7 @@ class Example:
         ee_global_id = body_start + ee_local_id
 
         return ArmSpec(
+            articulation_id=articulation_start,
             dof_start=dof_start,
             dof_count=dof_count,
             coord_start=coord_start,
@@ -543,6 +565,28 @@ class Example:
 
         self.J_flat = wp.empty(out_dim * in_dim, dtype=float)
         self.initial_pose = self.model.joint_q.numpy()[: self.robot_joint_coord_count].copy()
+        # Damped-Jacobian update used to produce per-frame PD position targets.
+        self.ik_target_pos_gain = 0.34
+        self.max_ik_step = 0.070
+        # Keep enough authority in grasp transport to avoid post-grasp stalling.
+        self.ik_target_pos_gain_grasp = 0.42
+        self.max_ik_step_grasp = 0.100
+        # Additional gripper feedforward force to accelerate closing under load.
+        self.gripper_close_threshold = 0.02
+        self.gripper_force_gain = 45.0
+        self.gripper_force_limit = 12.0
+        self.gripper_force_deadband = 0.0035
+
+    def _sync_robot_joint_state_from_bodies(self, state: State):
+        if not self.add_robot or self.robot_articulation_indices_wp is None:
+            return
+        eval_ik(
+            self.model,
+            state,
+            state.joint_q,
+            state.joint_qd,
+            indices=self.robot_articulation_indices_wp,
+        )
 
     def capture(self):
         if self.enable_state_monitor:
@@ -551,61 +595,6 @@ class Example:
         with wp.ScopedCapture() as capture:
             self.simulate()
         self.graph = capture.graph
-
-    def create_articulation(self, scene):
-        asset_path = newton.utils.download_asset("franka_emika_panda")
-
-        scene.add_urdf(
-            str(asset_path / "urdf" / "fr3_franka_hand.urdf"),
-            xform=wp.transform(
-                (-0.5, -0.5, -0.1),
-                wp.quat_identity(),
-            ),
-            floating=False,
-            scale=1,  # Units: meters
-            enable_self_collisions=False,
-            collapse_fixed_joints=True,
-            force_show_colliders=False,
-        )
-        # Keep consistent with rope_franka: control the wrist link (fr3_link7).
-        # This must be captured before rope bodies are appended to the scene.
-        self.endeffector_id = scene.body_count - 3
-
-        # Seed joints to match rope_franka reference pose
-        initial_joints = [0.0, 0.0, 0.0, -1.59695, 0.0, 2.5307, 0.0]
-        scene.joint_q[:7] = initial_joints
-
-        # Target position for rope end pickup (meter scale)
-        target_x = 0.0302
-        target_y = -0.4999
-        target_z = 0.2700
-        # Gripper settings
-        clamp_open = 0.08
-        clamp_close = 0.001
-        # Key poses for rope pickup from FREE END
-        self.robot_key_poses = np.array(
-            [
-                # [duration, x, y, z, qw, qx, qy, qz, gripper]
-                [3.0, target_x, target_y + 0.1, target_z + 0.25, 1, 0, 0, 0, clamp_open],
-                [4.0, target_x, target_y + 0.1, target_z + 0.03, 1, 0, 0, 0, clamp_open],
-                [4.0, target_x, target_y + 0.1, target_z + 0.03, 1, 0, 0, 0, clamp_open],
-                [10.0, target_x, target_y + 0.1, target_z + 0.03, 1, 0, 0, 0, clamp_close],
-                [3.0, target_x, target_y + 0.1, target_z + 0.4, 1, 0, 0, 0, clamp_close],
-                [3.0, 0.03, target_y + 0.3, target_z + 0.4, 1, 0, 0, 0, clamp_close],
-                [2.0, 0.03, target_y + 0.3, target_z + 0.4, 1, 0, 0, 0, clamp_open],
-            ],
-            dtype=np.float32,
-        )
-
-        self.targets = self.robot_key_poses[:, 1:]
-        self.transition_duration = self.robot_key_poses[:, 0]
-        self.target = self.targets[0]
-
-        self.robot_key_poses_time = np.cumsum(self.robot_key_poses[:, 0])
-        self.endeffector_offset = wp.transform(
-            [0.0, 0.0, 0.22],
-            wp.quat_identity(),
-        )
 
     def compute_body_jacobian(
         self,
@@ -638,12 +627,25 @@ class Example:
         jacobian = self.J_flat.numpy().reshape(6, in_dim)
         return jacobian[:3, :].astype(np.float32, copy=True)
 
-    def _compute_arm0_joint_qd(self, arm: ArmSpec, state_in: State, out_qd: np.ndarray):
+    def _compute_arm_joint_target_pos(
+        self,
+        arm: ArmSpec,
+        state_in: State,
+        out_target_pos: np.ndarray,
+        out_target_force: np.ndarray,
+    ):
         if self.sim_time >= arm.key_pose_times[-1]:
-            target = arm.targets[-1]
+            target = arm.targets[-1].astype(np.float32, copy=False)
+            interval = len(arm.targets) - 1
         else:
-            interval = int(np.searchsorted(arm.key_pose_times, self.sim_time))
-            target = arm.targets[interval]
+            interval = int(np.searchsorted(arm.key_pose_times, self.sim_time, side="left"))
+            seg_end = float(arm.key_pose_times[interval])
+            seg_start = float(arm.key_pose_times[interval - 1]) if interval > 0 else 0.0
+            seg_denom = max(seg_end - seg_start, 1.0e-6)
+            alpha = np.clip((self.sim_time - seg_start) / seg_denom, 0.0, 1.0)
+            seg_start_target = arm.targets[interval - 1] if interval > 0 else arm.targets[interval]
+            seg_end_target = arm.targets[interval]
+            target = ((1.0 - alpha) * seg_start_target + alpha * seg_end_target).astype(np.float32, copy=False)
 
         target_pos = wp.vec3(float(target[0]), float(target[1]), float(target[2]))
         gripper_target = float(target[3])
@@ -667,7 +669,7 @@ class Example:
         jacobian = jacobian_full[:, dof_slice]
         delta_target = arm.ee_delta.numpy()[0]
 
-        damping = 0.03
+        damping = 0.045
         j_t = jacobian.T
         jj_t = jacobian @ j_t + damping * np.eye(3, dtype=np.float32)
         j_inv = j_t @ np.linalg.inv(jj_t)
@@ -680,81 +682,73 @@ class Example:
         null_proj = identity - j_inv @ jacobian
         if arm.dof_count == arm.coord_count:
             q_init = self.initial_pose[coord_slice]
-            delta_q += null_proj @ (0.2 * (q_init - q))
+            # Keep mild posture regularization without overpowering Cartesian tracking.
+            delta_q += null_proj @ (0.08 * (q_init - q))
 
-        delta_q[-2] = gripper_target * 0.5 - q[-2]
-        delta_q[-1] = gripper_target * 0.5 - q[-1]
-        delta_q = np.clip(delta_q, -1.5, 1.5)
+        in_grasp_transport = interval >= 2 and gripper_target <= self.gripper_close_threshold
+        ik_gain = self.ik_target_pos_gain_grasp if in_grasp_transport else self.ik_target_pos_gain
+        ik_step_limit = self.max_ik_step_grasp if in_grasp_transport else self.max_ik_step
 
-        out_qd[dof_slice] = delta_q
+        delta_q = np.clip(delta_q, -ik_step_limit, ik_step_limit)
+        q_target = q + ik_gain * delta_q
+        q_target[-2] = gripper_target * 0.5
+        q_target[-1] = gripper_target * 0.5
 
-    def _compute_arm1_joint_qd(self, arm: ArmSpec, state_in: State, out_qd: np.ndarray):
-        if self.sim_time >= arm.key_pose_times[-1]:
-            target = arm.targets[-1]
-        else:
-            interval = int(np.searchsorted(arm.key_pose_times, self.sim_time))
-            target = arm.targets[interval]
+        q_lower = self.joint_limit_lower_np[coord_slice]
+        q_upper = self.joint_limit_upper_np[coord_slice]
+        finite_limits = np.isfinite(q_lower) & np.isfinite(q_upper) & (q_upper > q_lower)
+        q_target[finite_limits] = np.clip(q_target[finite_limits], q_lower[finite_limits], q_upper[finite_limits])
+        out_target_pos[coord_slice] = q_target
 
-        target_pos = wp.vec3(float(target[0]), float(target[1]), float(target[2]))
-        gripper_target = float(target[3])
+        # Feedforward closing effort for gripper DOFs while grasping/lifting.
+        out_target_force[dof_slice.stop - 2 : dof_slice.stop] = 0.0
+        if gripper_target <= self.gripper_close_threshold:
+            grip_err = np.array(
+                [q_target[-2] - q[-2], q_target[-1] - q[-1]],
+                dtype=np.float32,
+            )
+            # Ignore tiny error around contact equilibrium.
+            grip_err[np.abs(grip_err) < self.gripper_force_deadband] = 0.0
+            grip_force = np.clip(
+                self.gripper_force_gain * grip_err,
+                -self.gripper_force_limit,
+                self.gripper_force_limit,
+            )
+            out_target_force[dof_slice.stop - 2 : dof_slice.stop] = grip_force
 
-        wp.launch(
-            compute_ee_position_delta,
-            dim=1,
-            inputs=[state_in.body_q, arm.endeffector_offset, arm.endeffector_id, target_pos],
-            outputs=[arm.ee_delta],
-        )
-
-        jacobian_full = self.compute_body_jacobian(
-            state_in.joint_q,
-            state_in.joint_qd,
-            arm.endeffector_id,
-            arm.endeffector_offset,
-        )
-
-        dof_slice = slice(arm.dof_start, arm.dof_start + arm.dof_count)
-        coord_slice = slice(arm.coord_start, arm.coord_start + arm.coord_count)
-        jacobian = jacobian_full[:, dof_slice]
-        delta_target = arm.ee_delta.numpy()[0]
-
-        damping = 0.03
-        j_t = jacobian.T
-        jj_t = jacobian @ j_t + damping * np.eye(3, dtype=np.float32)
-        j_inv = j_t @ np.linalg.inv(jj_t)
-
-        q_all = state_in.joint_q.numpy()
-        q = q_all[coord_slice]
-        delta_q = j_inv @ delta_target
-
-        identity = np.eye(arm.dof_count, dtype=np.float32)
-        null_proj = identity - j_inv @ jacobian
-        if arm.dof_count == arm.coord_count:
-            q_init = self.initial_pose[coord_slice]
-            delta_q += null_proj @ (0.2 * (q_init - q))
-
-        delta_q[-2] = gripper_target * 0.5 - q[-2]
-        delta_q[-1] = gripper_target * 0.5 - q[-1]
-        delta_q = np.clip(delta_q, -1.5, 1.5)
-
-        out_qd[dof_slice] = delta_q
-
-    def generate_control_joint_qd(
+    def generate_control_joint_targets(
         self,
         state_in: State,
     ):
-        target_joint_qd = np.zeros(self.model.joint_dof_count, dtype=np.float32)
+        target_joint_pos = state_in.joint_q.numpy().astype(np.float32, copy=True)
+        target_joint_force = np.zeros(self.model.joint_dof_count, dtype=np.float32)
 
         if len(self.arm_specs) >= 1:
-            self._compute_arm0_joint_qd(self.arm_specs[0], state_in, target_joint_qd)
+            self._compute_arm_joint_target_pos(
+                self.arm_specs[0],
+                state_in,
+                target_joint_pos,
+                target_joint_force,
+            )
 
         if len(self.arm_specs) >= 2:
-            self._compute_arm1_joint_qd(self.arm_specs[1], state_in, target_joint_qd)
+            self._compute_arm_joint_target_pos(
+                self.arm_specs[1],
+                state_in,
+                target_joint_pos,
+                target_joint_force,
+            )
 
-        self.target_joint_qd.assign(target_joint_qd)
+        self.target_joint_pos.assign(target_joint_pos)
+        self.control.joint_target_pos.assign(self.target_joint_pos)
+        if self.target_joint_force is not None:
+            self.target_joint_force.assign(target_joint_force)
+            self.control.joint_f.assign(self.target_joint_force)
 
     def step(self):
         if self.add_robot:
-            self.generate_control_joint_qd(self.state_0)
+            self._sync_robot_joint_state_from_bodies(self.state_0)
+            self.generate_control_joint_targets(self.state_0)
         if self.graph is not None:
             wp.capture_launch(self.graph)
         else:
@@ -763,55 +757,51 @@ class Example:
     def simulate(self):
         for substep in range(self.sim_substeps):
             self.state_0.clear_forces()
-            self.state_1.clear_forces()
-
-            # Start from previous full state; state_1 will be updated to current
-            # external-rigid snapshot before VBD.
-            self.state_1.body_q.assign(self.state_0.body_q)
-            self.state_1.body_qd.assign(self.state_0.body_qd)
-            self.state_1.joint_q.assign(self.state_0.joint_q)
-            self.state_1.joint_qd.assign(self.state_0.joint_qd)
 
             # apply forces to the model for picking, wind, etc
             self.viewer.apply_forces(self.state_0)
-
-            if self.add_robot:
-                # Featherstone does not support CABLE joints, so temporarily narrow
-                # model dimensions to robot articulation ranges.
-                self.model.gravity.assign(self.gravity_zero)
-                self.model.shape_contact_pair_count = 0
-                self.model.body_count = self.robot_body_count
-                self.model.joint_count = self.robot_joint_count
-                self.model.joint_coord_count = self.robot_joint_coord_count
-                self.model.joint_dof_count = self.robot_joint_dof_count
-                self.model.articulation_count = self.robot_articulation_count
-
-                self.state_0.joint_qd.assign(self.target_joint_qd)
-                try:
-                    self.robot_solver.step(self.state_0, self.state_1, self.control, None, self.sim_dt)
-                finally:
-                    self.model.body_count = self.full_body_count
-                    self.model.joint_count = self.full_joint_count
-                    self.model.joint_coord_count = self.full_joint_coord_count
-                    self.model.joint_dof_count = self.full_joint_dof_count
-                    self.model.articulation_count = self.full_articulation_count
-                    self.model.gravity.assign(self.gravity_earth)
 
             # Refresh rigid history (used by AVBD friction/plasticity terms) and
             # contact manifold on a configurable cadence to avoid stale-history spikes.
             update_step_history = (substep % self.update_step_interval) == 0
             if update_step_history:
-                # Build contacts on the current external-rigid snapshot.
-                self.collision_pipeline.collide(self.state_1, self.contacts)
+                self.collision_pipeline.collide(self.state_0, self.contacts)
 
             if self.add_rod:
                 self.rope_solver.set_rigid_history_update(update_step_history)
-                self.rope_solver.step(self.state_0, self.state_1, self.control, self.contacts, self.sim_dt)
-                self.log_rope_particle_state(self.state_1, substep)
-
-            self.state_0, self.state_1 = self.state_1, self.state_0
+                # Single-state unified solve: update state_0 in-place.
+                self.rope_solver.step(self.state_0, self.state_0, self.control, self.contacts, self.sim_dt)
+                self._sync_robot_joint_state_from_bodies(self.state_0)
+                self.log_robot_joint_torque(substep)
+                self.log_rope_particle_state(self.state_0, substep)
 
             self.sim_time += self.sim_dt
+
+    def log_robot_joint_torque(self, substep: int):
+        if self.torque_monitor_file is None or not self.add_robot or len(self.arm_specs) < 2:
+            return
+        if not hasattr(self.rope_solver, "joint_drive_tau"):
+            return
+
+        tau_all = self.rope_solver.joint_drive_tau.numpy()
+
+        left_arm = self.arm_specs[0]
+        right_arm = self.arm_specs[1]
+        left_slice = slice(left_arm.dof_start, left_arm.dof_start + left_arm.dof_count)
+        right_slice = slice(right_arm.dof_start, right_arm.dof_start + right_arm.dof_count)
+
+        left_tau = tau_all[left_slice].astype(np.float32, copy=True)
+        right_tau = tau_all[right_slice].astype(np.float32, copy=True)
+        left_tau_l2 = float(np.linalg.norm(left_tau))
+        right_tau_l2 = float(np.linalg.norm(right_tau))
+
+        left_cols = ",".join(f"{float(v):.9f}" for v in left_tau.tolist())
+        right_cols = ",".join(f"{float(v):.9f}" for v in right_tau.tolist())
+        self.torque_monitor_file.write(
+            f"{self.torque_monitor_step_index},{self.sim_time:.9f},{substep},"
+            f"{left_tau_l2:.9f},{right_tau_l2:.9f},{left_cols},{right_cols}\n"
+        )
+        self.torque_monitor_step_index += 1
 
     def log_rope_particle_state(self, state: State, substep: int):
         """Log rope segment positions and velocities to a text file for spike diagnosis."""

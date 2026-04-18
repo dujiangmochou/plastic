@@ -1,0 +1,428 @@
+\documentclass{article}
+\usepackage[utf8]{inputenc}
+\usepackage{amsmath, amssymb, amsfonts}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usepackage{graphicx}
+\usepackage{geometry}
+\geometry{margin=1in}
+
+\title{VBD-Based Cable and Plastic Deformation Implementation}
+\author{Newton Physics Engine Development Team}
+\date{\today}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+This document presents a comprehensive overview of cable simulation and plastic deformation implementation based on Volume-Based Dynamics (VBD). We extend the compliant position-based dynamics framework from Liu et al.~\cite{liu2022} to support both elastic cable behavior and irreversible plastic deformation. Our implementation uses the Augmented VBD (AVBD) algorithm with curvature-based bending constraints and Dahl friction hysteresis for realistic rope dynamics. The mathematical formulation is accompanied by pseudocode for practical implementation.
+\end{abstract}
+
+\section{Introduction}
+
+Deformable linear objects (DLOs) such as cables, ropes, and wires present unique challenges in physics simulation due to their complex constitutive behavior. Key physical phenomena include:
+
+\begin{itemize}
+    \item \textbf{Stretching}: Axial deformation along the cable length
+    \item \textbf{Bending}: Resistance to curvature changes
+    \item \textbf{Twisting}: Torsional deformation about the centerline
+    \item \textbf{Plasticity}: Permanent deformation when stress exceeds yield threshold
+    \item \textbf{Hysteresis}: Energy dissipation during cyclic loading
+\end{itemize}
+
+Our implementation builds upon the VBD framework, which solves for equilibrium through incremental constraint projection rather than explicit force accumulation.
+
+\section{Mathematical Foundation}
+
+\subsection{Cable Discretization}
+
+A cable is discretized into $N$ rigid bodies (capsules) connected by $N-1$ cable joints. Each body $i$ has:
+\begin{itemize}
+    \item Position $\mathbf{x}_i \in \mathbb{R}^3$
+    \item Orientation $\mathbf{q}_i \in \text{SO}(3)$ (unit quaternion)
+    \item Velocity $\mathbf{v}_i = (\boldsymbol{\omega}_i, \dot{\mathbf{x}}_i)$ (spatial vector)
+\end{itemize}
+
+\subsection{Curvature Formulation}
+
+For cable joints, we define the curvature vector $\boldsymbol{\kappa}$ as:
+
+\begin{equation}
+\boldsymbol{\kappa} = \log\left(\mathbf{R}_{\text{rel}} \mathbf{R}_{\text{rel,rest}}^{-1}\right)
+\end{equation}
+
+where $\mathbf{R}_{\text{rel}} = \mathbf{R}_p^{\mathsf{T}} \mathbf{R}_c$ is the relative rotation matrix from parent to child, and $\mathbf{R}_{\text{rel,rest}}$ is the rest configuration.
+
+The rotation vector representation provides:
+\begin{equation}
+\boldsymbol{\kappa} = \theta \cdot \mathbf{a}
+\end{equation}
+where $\theta$ is the bend angle and $\mathbf{a}$ is the rotation axis.
+
+\subsection{Time Derivative of Curvature}
+
+The curvature rate is computed analytically:
+
+\begin{equation}
+\dot{\boldsymbol{\kappa}} = \mathbf{J}_r^{-1}(\boldsymbol{\kappa}) \cdot \mathbf{R}_{\text{align}}^{\mathsf{T}} \cdot \boldsymbol{\omega}_{\text{rel}}
+\end{equation}
+
+where:
+\begin{align}
+    \boldsymbol{\omega}_{\text{rel}} &= \mathbf{R}_p^{\mathsf{T}} (\boldsymbol{\omega}_c - \boldsymbol{\omega}_p) \\
+    \mathbf{R}_{\text{align}} &= \mathbf{R}_{\text{rel}} \mathbf{R}_{\text{rel,rest}}^{-1} \\
+    \mathbf{J}_r^{-1}(\boldsymbol{\kappa}) &= \mathbf{I} + \frac{1}{2}[\boldsymbol{\kappa}]_\times + \beta[\boldsymbol{\kappa}]_\times^2
+\end{align}
+
+with $\beta = \frac{1}{\|\boldsymbol{\kappa}\|^2} - \frac{1+\cos\|\boldsymbol{\kappa}\|}{2\|\boldsymbol{\kappa}\|\sin\|\boldsymbol{\kappa}\|}$ and $[\cdot]_\times$ denoting the skew-symmetric matrix.
+
+\section{Cable Constraints}
+
+\subsection{Linear Stretch Constraint}
+
+For two adjacent bodies at positions $\mathbf{x}_p$ (parent) and $\mathbf{x}_c$ (child), the linear constraint error is:
+
+\begin{equation}
+\mathbf{C}_{\text{stretch}} = \mathbf{x}_c - \mathbf{x}_p
+\end{equation}
+
+The constraint force and Hessian are:
+
+\begin{align}
+    \mathbf{f}_{\text{stretch}} &= k_s \mathbf{C}_{\text{stretch}} \\
+    \mathbf{H}_{\text{stretch}} &= k_s \mathbf{I}_{3\times3}
+\end{align}
+
+where $k_s$ is the stretch stiffness coefficient.
+
+\subsection{Angular Bending Constraint}
+
+The bending torque is computed from the curvature:
+
+\begin{equation}
+\boldsymbol{\tau}_{\text{bend}} = k_b \boldsymbol{\kappa}
+\end{equation}
+
+The Hessian in the angular subspace is:
+
+\begin{equation}
+\mathbf{H}_{\theta\theta} = \mathbf{J}_w \cdot k_b \mathbf{I}_{3\times3} \cdot \mathbf{J}_w^{\mathsf{T}}
+\end{equation}
+
+where $\mathbf{J}_w = \mathbf{R}_p \mathbf{R}_{\text{align}} \mathbf{J}_r^{-\mathsf{T}}$ is the world-frame Jacobian.
+
+\subsection{Damping}
+
+Viscoelastic damping is applied to both constraints:
+
+\begin{align}
+    \mathbf{f}_{\text{damp}} &= \gamma k_s \dot{\mathbf{C}}_{\text{stretch}} \\
+    \boldsymbol{\tau}_{\text{damp}} &= \gamma k_b \dot{\boldsymbol{\kappa}}
+\end{align}
+
+where $\gamma$ is the damping ratio and $\dot{\mathbf{C}}_{\text{stretch}} = (\mathbf{v}_c - \mathbf{v}_p)$.
+
+\section{Plastic Deformation}
+
+\subsection{Yield Surface Model}
+
+Plastic deformation occurs when the elastic stress exceeds a yield threshold. We implement a per-joint yield surface:
+
+\begin{equation}
+\Phi(\boldsymbol{\kappa}) = \|\boldsymbol{\kappa} - \boldsymbol{\kappa}_p\| - \kappa_{\text{yield}} \leq 0
+\end{equation}
+
+where $\boldsymbol{\kappa}_p$ is the accumulated plastic curvature and $\kappa_{\text{yield}}$ is the yield threshold.
+
+\subsection{Plastic Flow Rule}
+
+When $\Phi > 0$, plastic flow updates the plastic curvature:
+
+\begin{algorithm}
+\caption{Plastic Flow Update}
+\begin{algorithmic}[1]
+\STATE Input: current curvature $\boldsymbol{\kappa}$, plastic curvature $\boldsymbol{\kappa}_p$, yield threshold $\kappa_{\text{yield}}$
+\STATE Compute elastic curvature: $\boldsymbol{\kappa}_e = \boldsymbol{\kappa} - \boldsymbol{\kappa}_p$
+\IF{$\|\boldsymbol{\kappa}_e\| > \kappa_{\text{yield}}$}
+    \STATE Compute flow direction: $\mathbf{n} = \boldsymbol{\kappa}_e / \|\boldsymbol{\kappa}_e\|$
+    \STATE Update plastic curvature:
+    \STATE $\boldsymbol{\kappa}_p \leftarrow \boldsymbol{\kappa}_p + (\|\boldsymbol{\kappa}_e\| - \kappa_{\text{yield}}) \mathbf{n}$
+    \STATE Clamp elastic curvature to yield surface:
+    \STATE $\boldsymbol{\kappa}_e \leftarrow \kappa_{\text{yield}} \mathbf{n}$
+\ENDIF
+\STATE Output: updated $\boldsymbol{\kappa}_p$, elastic curvature $\boldsymbol{\kappa}_e$
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Modified Bending Torque with Plasticity}
+
+The bending torque is computed using the elastic curvature only:
+
+\begin{equation}
+\boldsymbol{\tau}_{\text{bend}} = k_b (\boldsymbol{\kappa} - \boldsymbol{\kappa}_p)
+\end{equation}
+
+This ensures that plastic deformation represents a permanent offset in the rest shape.
+
+\section{Dahl Friction Model}
+
+\subsection{Hysteresis Formulation}
+
+For realistic hysteresis behavior, we implement the Dahl friction model:
+
+\begin{equation}
+\dot{\boldsymbol{\sigma}} = \frac{1}{\tau} \left( k_b \dot{\boldsymbol{\kappa}} - \|\dot{\boldsymbol{\kappa}}\| \boldsymbol{\sigma} \right)
+\end{equation}
+
+where $\boldsymbol{\sigma}$ is the friction stress and $\tau$ is the memory decay length.
+
+The Dahl model parameters are:
+\begin{itemize}
+    \item $\epsilon_{\max}$: Maximum plastic strain [rad]
+    \item $\tau$: Memory decay length [rad]
+\end{itemize}
+
+\subsection{Friction Force Contribution}
+
+The friction contributes an additional torque:
+
+\begin{align}
+    \boldsymbol{\tau}_{\text{fric}} &= \boldsymbol{\sigma} \\
+    \mathbf{H}_{\text{fric}} &= \text{diag}(\sigma_0, \sigma_1, \sigma_2)
+\end{align}
+
+where $\boldsymbol{\sigma}_0$ represents the pre-computed friction state from the previous iteration.
+
+\section{VBD Solver Algorithm}
+
+\subsection{Main Solve Loop}
+
+\begin{algorithm}
+\caption{VBD Cable Solver Step}
+\begin{algorithmic}[1]
+\STATE Input: state $\mathbf{q}^n$, timestep $\Delta t$, iterations $K$
+\FOR{$k = 0$ to $K-1$}
+    \STATE Compute constraint forces and Hessians
+    \STATE Accumulate contact forces
+    \FOR{each body $i$}
+        \STATE Build effective mass matrix $\tilde{\mathbf{M}}_i = \mathbf{M}_i - \mathbf{H}_i$
+        \STATE Solve: $\tilde{\mathbf{M}}_i \Delta \mathbf{q}_i = -\mathbf{f}_i \Delta t$
+        \STATE Update: $\mathbf{q}_i^{k+1} = \mathbf{q}_i^k + \Delta \mathbf{q}_i$
+    \ENDFOR
+    \IF{plasticity enabled}
+        \STATE Update plastic curvature $\boldsymbol{\kappa}_p$
+    \ENDIF
+    \IF{Dahl friction enabled}
+        \STATE Update Dahl state $\boldsymbol{\sigma}$
+    \ENDIF
+\ENDFOR
+\STATE Integrate velocity: $\mathbf{v}^{n+1} = (\mathbf{q}^{K} - \mathbf{q}^n) / \Delta t$
+\STATE Output: updated state $\mathbf{q}^{n+1}$
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Cholesky Solver for 6x6 Systems}
+
+Each rigid body requires solving a 6x6 linear system:
+
+\begin{equation}
+\begin{bmatrix}
+\mathbf{H}_{ll} & \mathbf{H}_{al}^{\mathsf{T}} \\
+\mathbf{H}_{al} & \mathbf{H}_{aa}
+\end{bmatrix}
+\begin{bmatrix}
+\Delta \mathbf{x} \\
+\Delta \boldsymbol{\theta}
+\end{bmatrix}
+= -
+\begin{bmatrix}
+\mathbf{f}_l \\
+\mathbf{f}_a
+\end{bmatrix}
+\end{equation}
+
+We use Cholesky factorization for SPD matrices:
+
+\begin{algorithm}
+\caption{Packed Cholesky Solve}
+\begin{algorithmic}[1]
+\STATE Input: SPD matrix $\mathbf{A}$, RHS $\mathbf{b}$
+\STATE Factorize: $\mathbf{A} = \mathbf{L}\mathbf{L}^{\mathsf{T}}$ (packed storage)
+\STATE Forward substitution: $\mathbf{L}\mathbf{y} = \mathbf{b}$
+\STATE Backward substitution: $\mathbf{L}^{\mathsf{T}}\mathbf{x} = \mathbf{y}$
+\STATE Output: solution $\mathbf{x}$
+\end{algorithmic}
+\end{algorithm}
+
+\section{Contact Modeling}
+
+\subsection{Rigid-Rigid Contacts}
+
+Contact forces follow a spring-damper-friction model:
+
+\begin{align}
+    f_n &= k_e d - k_d (\mathbf{v}_r \cdot \mathbf{n}) \quad \text{(normal)} \\
+    \mathbf{f}_t &= -\mu f_n \frac{\mathbf{v}_t - \mathbf{v}_t^n}{\|\mathbf{v}_t\|} \quad \text{(tangential)}
+\end{align}
+
+where:
+\begin{itemize}
+    \item $d$: penetration depth
+    \item $\mathbf{n}$: contact normal
+    $\mathbf{v}_r$: relative velocity
+    \item $\mathbf{v}_t$: tangential velocity component
+\end{itemize}
+
+\subsection{Body-Particle Contacts}
+
+For cable particles contacting rigid bodies:
+
+\begin{algorithm}
+\caption{Body-Particle Contact Evaluation}
+\begin{algorithmic}[1]
+\STATE Input: particle position $\mathbf{p}$, body transform $\mathbf{T}_b$, contact point $\mathbf{c}_b$, normal $\mathbf{n}$
+\STATE Transform contact to world: $\mathbf{c}_w = \mathbf{T}_b \mathbf{c}_b$
+\STATE Compute penetration: $d = r - \mathbf{n} \cdot (\mathbf{p} - \mathbf{c}_w)$
+\IF{$d > 0$}
+    \STATE Normal force: $f_n = k_e d$
+    \STATE Compute relative velocity at contact point
+    \STATE Apply Coulomb friction in tangent plane
+    \STATE Accumulate force and Hessian to particle
+\ENDIF
+\end{algorithmic}
+\end{algorithm}
+
+\section{Implementation Details}
+
+\subsection{Cable Creation API}
+
+\begin{algorithm}
+\caption{Cable Creation}
+\begin{algorithmic}[1]
+\STATE Input: start position $\mathbf{p}_0$, direction $\mathbf{d}$, length $L$, segments $N$
+\STATE Compute segment length: $\Delta s = L / N$
+\STATE Generate points: $\mathbf{p}_i = \mathbf{p}_0 + i \Delta s \hat{\mathbf{d}}$ for $i = 0, \ldots, N$
+\STATE Generate parallel-transport quaternions:
+\FOR{$i = 0$ to $N-1$}
+    \STATE Segment direction: $\mathbf{d}_i = \mathbf{p}_{i+1} - \mathbf{p}_i$
+    \STATE Quaternion: $\mathbf{q}_i = \text{rotation from } +\hat{z} \text{ to } \mathbf{d}_i$
+    \IF{$i > 0$}
+        \STATE Minimize twist: $\mathbf{q}_i \leftarrow \mathbf{q}_i \mathbf{q}_{i-1}$
+    \ENDIF
+\ENDFOR
+\STATE Create bodies and joints with:
+\begin{itemize}
+    \item Stretch stiffness: $k_s = E A / \Delta s$
+    \item Bend stiffness: $k_b = E I / \Delta s$
+    \item Yield threshold: $\kappa_{\text{yield}}$ (per-joint if needed)
+\end{itemize}
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Material Properties}
+
+From elastic moduli (Young's modulus $E$, radius $r$):
+
+\begin{align}
+    \text{Stretch stiffness: } k_s &= E \cdot \pi r^2 \quad [\text{N}] \\
+    \text{Bend stiffness: } k_b &= E \cdot \frac{\pi r^4}{4} \quad [\text{N}\cdot\text{m}^2]
+\end{align}
+
+The solver normalizes by segment length internally.
+
+\subsection{Per-Joint Plasticity Setup}
+
+\begin{algorithm}
+\caption{Plasticity Configuration}
+\begin{algorithmic}[1]
+\STATE Register VBD custom attributes before adding rods
+\STATE Add rod with default yield threshold:
+\STATE \quad $\text{yield\_bend} = 0.0$ (infinite, no plasticity)
+\STATE Override for specific joints:
+\STATE \quad $\text{yield\_bend\_per\_joint} = \{j_1: \kappa_1, j_2: \kappa_2, \ldots\}$
+\STATE After finalization, set solver plasticity parameters:
+\STATE \quad $\text{solver.set\_cable\_yield\_plasticity\_parameters}(\kappa_{\text{yield}}, \text{model})$
+\STATE Apply initial plastic deformation (optional):
+\STATE \quad $\text{solver.set\_joint\_plastic\_curvature}(j, \boldsymbol{\kappa}_p)$
+\end{algorithmic}
+\end{algorithm}
+
+\section{Examples and Applications}
+
+\subsection{Simple Plastic Rope}
+
+The 20-segment rope with plasticity at joint 10 creates an L-shape:
+
+\begin{itemize}
+    \item 90-degree plastic bend around Z-axis at joint 10
+    \item Yield threshold: 0.5 rad
+    \item Demonstrates permanent deformation retention
+\end{itemize}
+
+\subsection{Franka-Rope Manipulation}
+
+Integration with robotic manipulation:
+
+\begin{itemize}
+    \item Hybrid solver: Featherstone for robot, VBD for rope
+    \item Contact-based grasping with friction
+    \item Plastic rope maintains L-shape during pickup
+\end{itemize}
+
+\subsection{Cable Bundle Hysteresis}
+
+Dahl friction demonstration:
+
+\begin{itemize}
+    \item 7 cables in hexagonal bundle
+    \item Moving obstacles apply cyclic loading
+    \item Hysteresis loops captured via Dahl model
+    \item Parameters: $\epsilon_{\max} = 2.0$ rad, $\tau = 0.1$ rad
+\end{itemize}
+
+\section{Performance Considerations}
+
+\subsection{CUDA Graph Capture}
+
+For optimal performance:
+
+\begin{itemize}
+    \item Capture simulation loop into CUDA graph
+    \item Avoid host-side branching
+    \item Use device arrays for all state
+\end{itemize}
+
+\subsection{Contact Buffer Sizing}
+
+Pre-allocated buffers prevent runtime allocation:
+
+\begin{itemize}
+    \item \texttt{rigid\_body\_contact\_buffer\_size}: body-body contacts
+    \item \texttt{rigid\_body\_particle\_contact\_buffer\_size}: body-particle contacts
+\end{itemize}
+
+\section{Conclusion}
+
+Our VBD-based implementation provides:
+\begin{enumerate}
+    \item Efficient cable simulation with stretch and bending
+    \item Physically-accurate plastic deformation via yield surfaces
+    \item Realistic hysteresis through Dahl friction
+    \item GPU acceleration via Warp kernels
+    \item Integration with rigid body dynamics
+\end{enumerate}
+
+The formulation extends the work of Liu et al.~\cite{liu2022} with improved plasticity and hysteresis modeling, enabling realistic simulation of deformable cables in robotic manipulation scenarios.
+
+\bibliographystyle{plain}
+\begin{thebibliography}{9}
+
+\bibitem{liu2022}
+Fei Liu, Entong Su, Jingpei Lu, Mingen Li, and Michael C. Yip.
+\newblock Differentiable robotic manipulation of deformable rope-like objects using compliant position-based dynamics.
+\newblock \emph{arXiv preprint arXiv:2202.09714}, 2022.
+
+\end{thebibliography}
+
+\end{document}

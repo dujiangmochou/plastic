@@ -4073,22 +4073,25 @@ class ModelBuilder:
         child_xform: Transform | None = None,
         stretch_stiffness: float | None = None,
         stretch_damping: float | None = None,
+        shear_stiffness: float | None = None,
+        shear_damping: float | None = None,
         bend_stiffness: float | None = None,
         bend_damping: float | None = None,
+        twist_stiffness: float | None = None,
+        twist_damping: float | None = None,
         label: str | None = None,
         collision_filter_parent: bool = True,
         enabled: bool = True,
         custom_attributes: dict[str, Any] | None = None,
         **kwargs,
     ) -> int:
-        """Adds a cable joint to the model. It has two degrees of freedom: one linear (stretch)
-        that constrains the distance between the attachment points, and one angular (bend/twist)
-        that penalizes the relative rotation of the attachment frames.
+        """Adds a cable joint to the model. It has six degrees of freedom: three linear (stretch + 2 shear)
+        and three angular (2 bend + twist).
 
         .. note::
 
             Cable joints are supported by :class:`newton.solvers.SolverVBD`, which uses an
-            AVBD backend for rigid bodies. For cable joints, the stretch and bend behavior
+            AVBD backend for rigid bodies. For cable joints, the stretch, shear, bend, and twist behavior
             is defined by the parent/child attachment transforms; the joint axis stored in
             :class:`JointDofConfig` is not currently used directly.
 
@@ -4101,13 +4104,21 @@ class ModelBuilder:
                 translation is the attachment point.
             stretch_stiffness: Cable stretch stiffness (stored as ``target_ke``) [N/m]. If None, defaults to 1.0e9.
             stretch_damping: Cable stretch damping (stored as ``target_kd``). In :class:`newton.solvers.SolverVBD`
-                this is a dimensionless (Rayleigh-style) coefficient. If None,
+                this is a dimensionless (Rayleigh-style) coefficient. If None, defaults to 0.0.
+            shear_stiffness: Cable shear stiffness (stored as ``target_ke``) [N/m]. Controls resistance to
+                transverse displacement. If None, defaults to the value of ``stretch_stiffness``.
+            shear_damping: Cable shear damping (stored as ``target_kd``). In :class:`newton.solvers.SolverVBD`
+                this is a dimensionless (Rayleigh-style) coefficient. If None, defaults to the value of
+                ``stretch_damping``.
+            bend_stiffness: Cable bend stiffness (stored as ``target_ke``) [N*m] (torque per radian). If None,
                 defaults to 0.0.
-            bend_stiffness: Cable bend/twist stiffness (stored as ``target_ke``) [N*m] (torque per radian). If None,
-                defaults to 0.0.
-            bend_damping: Cable bend/twist damping (stored as ``target_kd``). In :class:`newton.solvers.SolverVBD`
-                this is a dimensionless (Rayleigh-style) coefficient. If None,
-                defaults to 0.0.
+            bend_damping: Cable bend damping (stored as ``target_kd``). In :class:`newton.solvers.SolverVBD`
+                this is a dimensionless (Rayleigh-style) coefficient. If None, defaults to 0.0.
+            twist_stiffness: Cable twist stiffness (stored as ``target_ke``) [N*m] (torque per radian). Controls
+                resistance to torsion. If None, defaults to the value of ``bend_stiffness``.
+            twist_damping: Cable twist damping (stored as ``target_kd``). In :class:`newton.solvers.SolverVBD`
+                this is a dimensionless (Rayleigh-style) coefficient. If None, defaults to the value of
+                ``bend_damping``.
             label: The label of the joint.
             collision_filter_parent: Whether to filter collisions between shapes of the parent and child bodies.
             enabled: Whether the joint is enabled.
@@ -4118,15 +4129,31 @@ class ModelBuilder:
             The index of the added joint.
 
         """
-        # Linear DOF (stretch)
+        # Linear DOFs: stretch + 2 shear
         se_ke = 1.0e9 if stretch_stiffness is None else stretch_stiffness
         se_kd = 0.0 if stretch_damping is None else stretch_damping
-        ax_lin = ModelBuilder.JointDofConfig(target_ke=se_ke, target_kd=se_kd)
+        sh_ke = se_ke if shear_stiffness is None else shear_stiffness
+        sh_kd = se_kd if shear_damping is None else shear_damping
 
-        # Angular DOF (bend/twist)
+        # Angular DOFs: 2 bend + twist
         bend_ke = 0.0 if bend_stiffness is None else bend_stiffness
         bend_kd = 0.0 if bend_damping is None else bend_damping
-        ax_ang = ModelBuilder.JointDofConfig(target_ke=bend_ke, target_kd=bend_kd)
+        twist_ke = bend_ke if twist_stiffness is None else twist_stiffness
+        twist_kd = bend_kd if twist_damping is None else twist_damping
+
+        # 3 linear axes: [stretch, shear1, shear2]
+        lin_axes = [
+            ModelBuilder.JointDofConfig(target_ke=se_ke, target_kd=se_kd),
+            ModelBuilder.JointDofConfig(target_ke=sh_ke, target_kd=sh_kd),
+            ModelBuilder.JointDofConfig(target_ke=sh_ke, target_kd=sh_kd),
+        ]
+
+        # 3 angular axes: [bend1, bend2, twist]
+        ang_axes = [
+            ModelBuilder.JointDofConfig(target_ke=bend_ke, target_kd=bend_kd),
+            ModelBuilder.JointDofConfig(target_ke=bend_ke, target_kd=bend_kd),
+            ModelBuilder.JointDofConfig(target_ke=twist_ke, target_kd=twist_kd),
+        ]
 
         return self.add_joint(
             JointType.CABLE,
@@ -4134,8 +4161,8 @@ class ModelBuilder:
             child,
             parent_xform=parent_xform,
             child_xform=child_xform,
-            linear_axes=[ax_lin],
-            angular_axes=[ax_ang],
+            linear_axes=lin_axes,
+            angular_axes=ang_axes,
             label=label,
             collision_filter_parent=collision_filter_parent,
             enabled=enabled,
@@ -6147,8 +6174,12 @@ class ModelBuilder:
         cfg: ShapeConfig | None = None,
         stretch_stiffness: float | None = None,
         stretch_damping: float | None = None,
+        shear_stiffness: float | None = None,
+        shear_damping: float | None = None,
         bend_stiffness: float | None = None,
         bend_damping: float | None = None,
+        twist_stiffness: float | None = None,
+        twist_damping: float | None = None,
         yield_bend: float | None = None,
         yield_bend_per_joint: dict[int, float] | None = None,
         closed: bool = False,
@@ -6159,8 +6190,8 @@ class ModelBuilder:
 
         Constructs a chain of capsule bodies from the given centerline points and orientations.
         Each segment is a capsule aligned by the corresponding quaternion, and adjacent capsules
-        are connected by cable joints providing one linear (stretch) and one angular (bend/twist)
-        degree of freedom.
+        are connected by cable joints providing three linear (stretch + 2 shear) and three angular
+        (2 bend + twist) degrees of freedom.
 
         Args:
             positions: Centerline node positions (segment endpoints) in world space. These are the
@@ -6173,17 +6204,25 @@ class ModelBuilder:
             radius: Capsule radius.
             cfg: Shape configuration for the capsules. If None, :attr:`default_shape_cfg` is used.
             stretch_stiffness: Stretch stiffness for the cable joints. For rods, this is treated as a
-                material-like axial/shear stiffness (commonly interpreted as EA)
+                material-like axial stiffness (commonly interpreted as EA)
                 with units [N] and is internally converted to an effective point stiffness [N/m] by dividing by
                 segment length. If None, defaults to 1.0e9.
             stretch_damping: Stretch damping for the cable joints (applied per-joint; not length-normalized). If None,
                 defaults to 0.0.
-            bend_stiffness: Bend/twist stiffness for the cable joints. For rods, this is treated as a
-                material-like bending/twist stiffness (e.g., EI) with units [N*m^2] and is internally converted to
+            shear_stiffness: Shear stiffness for the cable joints. Controls resistance to transverse
+                displacement. If None, defaults to the value of ``stretch_stiffness``.
+            shear_damping: Shear damping for the cable joints (applied per-joint; not length-normalized). If None,
+                defaults to the value of ``stretch_damping``.
+            bend_stiffness: Bend stiffness for the cable joints. For rods, this is treated as a
+                material-like bending stiffness (e.g., EI) with units [N*m^2] and is internally converted to
                 an effective per-joint stiffness [N*m] (torque per radian) by dividing by segment length. If None,
                 defaults to 0.0.
-            bend_damping: Bend/twist damping for the cable joints (applied per-joint; not length-normalized). If None,
+            bend_damping: Bend damping for the cable joints (applied per-joint; not length-normalized). If None,
                 defaults to 0.0.
+            twist_stiffness: Twist stiffness for the cable joints. Controls resistance to torsion.
+                If None, defaults to the value of ``bend_stiffness``.
+            twist_damping: Twist damping for the cable joints (applied per-joint; not length-normalized). If None,
+                defaults to the value of ``bend_damping``.
             yield_bend: Yield surface plasticity threshold [rad] for cable bending. If provided, sets
                 the per-joint ``yield_bend`` attribute (``model.vbd.yield_bend``) for all created joints.
                 Use with :class:`newton.solvers.SolverVBD` with ``rigid_enable_yield_plasticity=True``.
@@ -6215,8 +6254,8 @@ class ModelBuilder:
         Note:
             - Bend defaults are 0.0 (no bending resistance unless specified). Stretch defaults to a high
               stiffness (1.0e9), which keeps neighboring capsules closely coupled (approximately inextensible).
-            - Internally, stretch and bend stiffnesses are pre-scaled by dividing by segment length so solver kernels
-              do not need per-segment length normalization.
+            - Internally, stretch, shear, bend, and twist stiffnesses are pre-scaled by dividing by segment
+              length so solver kernels do not need per-segment length normalization.
             - Damping values are passed through as provided (per joint) and are not length-normalized.
             - Each segment is implemented as a capsule primitive. The segment's body transform is
               placed at the start point ``positions[i]`` with a local center-of-mass offset of
@@ -6231,13 +6270,21 @@ class ModelBuilder:
         stretch_stiffness = 1.0e9 if stretch_stiffness is None else stretch_stiffness
         stretch_damping = 0.0 if stretch_damping is None else stretch_damping
 
+        # Shear defaults: inherit from stretch (preserves pre-6DOF isotropic linear behavior)
+        shear_stiffness = stretch_stiffness if shear_stiffness is None else shear_stiffness
+        shear_damping = stretch_damping if shear_damping is None else shear_damping
+
         # Bend defaults: 0.0 (users must explicitly set for bending resistance)
         bend_stiffness = 0.0 if bend_stiffness is None else bend_stiffness
         bend_damping = 0.0 if bend_damping is None else bend_damping
 
+        # Twist defaults: inherit from bend
+        twist_stiffness = bend_stiffness if twist_stiffness is None else twist_stiffness
+        twist_damping = bend_damping if twist_damping is None else twist_damping
+
         # Input validation
-        if stretch_stiffness < 0.0 or bend_stiffness < 0.0:
-            raise ValueError("add_rod: stretch_stiffness and bend_stiffness must be >= 0")
+        if stretch_stiffness < 0.0 or bend_stiffness < 0.0 or shear_stiffness < 0.0 or twist_stiffness < 0.0:
+            raise ValueError("add_rod: stretch_stiffness, shear_stiffness, bend_stiffness, and twist_stiffness must be >= 0")
 
         num_segments = len(positions) - 1
         if num_segments < 1:
@@ -6276,8 +6323,12 @@ class ModelBuilder:
             cfg=cfg,
             stretch_stiffness=stretch_stiffness,
             stretch_damping=stretch_damping,
+            shear_stiffness=shear_stiffness,
+            shear_damping=shear_damping,
             bend_stiffness=bend_stiffness,
             bend_damping=bend_damping,
+            twist_stiffness=twist_stiffness,
+            twist_damping=twist_damping,
             yield_bend=yield_bend,
             yield_bend_per_joint=yield_bend_per_joint,
             label=label,
@@ -6317,7 +6368,9 @@ class ModelBuilder:
 
                 # Normalize stiffness by segment length, consistent with add_rod_graph().
                 stretch_ke_eff = stretch_stiffness / L_last
+                shear_ke_eff = shear_stiffness / L_last
                 bend_ke_eff = bend_stiffness / L_last
+                twist_ke_eff = twist_stiffness / L_last
 
                 loop_joint_label = f"{label}_cable_{len(link_joints) + 1}" if label else None
                 j_loop = self.add_joint_cable(
@@ -6325,10 +6378,14 @@ class ModelBuilder:
                     child=first_body,
                     parent_xform=parent_xform,
                     child_xform=child_xform,
-                    bend_stiffness=bend_ke_eff,
-                    bend_damping=bend_damping,
                     stretch_stiffness=stretch_ke_eff,
                     stretch_damping=stretch_damping,
+                    shear_stiffness=shear_ke_eff,
+                    shear_damping=shear_damping,
+                    bend_stiffness=bend_ke_eff,
+                    bend_damping=bend_damping,
+                    twist_stiffness=twist_ke_eff,
+                    twist_damping=twist_damping,
                     label=loop_joint_label,
                     collision_filter_parent=True,
                     enabled=True,
@@ -6354,8 +6411,12 @@ class ModelBuilder:
         cfg: ShapeConfig | None = None,
         stretch_stiffness: float | None = None,
         stretch_damping: float | None = None,
+        shear_stiffness: float | None = None,
+        shear_damping: float | None = None,
         bend_stiffness: float | None = None,
         bend_damping: float | None = None,
+        twist_stiffness: float | None = None,
+        twist_damping: float | None = None,
         yield_bend: float | None = None,
         yield_bend_per_joint: dict[int, float] | None = None,
         label: str | None = None,
@@ -6396,9 +6457,17 @@ class ModelBuilder:
             stretch_stiffness: Material-like axial stiffness (EA) [N], normalized by edge length
                 into an effective joint stiffness [N/m]. Defaults to 1.0e9.
             stretch_damping: Stretch damping (per joint). Defaults to 0.0.
-            bend_stiffness: Material-like bend/twist stiffness (EI) [N*m^2], normalized by edge
+            shear_stiffness: Material-like shear stiffness [N], normalized by edge length
+                into an effective joint stiffness [N/m]. Controls resistance to transverse
+                displacement. Defaults to the value of ``stretch_stiffness``.
+            shear_damping: Shear damping (per joint). Defaults to the value of ``stretch_damping``.
+            bend_stiffness: Material-like bend stiffness (EI) [N*m^2], normalized by edge
                 length into an effective joint stiffness [N*m]. Defaults to 0.0.
-            bend_damping: Bend/twist damping (per joint). Defaults to 0.0.
+            bend_damping: Bend damping (per joint). Defaults to 0.0.
+            twist_stiffness: Material-like twist stiffness (GJ) [N*m^2], normalized by edge
+                length into an effective joint stiffness [N*m]. Controls resistance to torsion.
+                Defaults to the value of ``bend_stiffness``.
+            twist_damping: Twist damping (per joint). Defaults to the value of ``bend_damping``.
             yield_bend: Yield surface plasticity threshold [rad] for cable bending. If provided, sets
                 the per-joint ``yield_bend`` attribute (``model.vbd.yield_bend``) for all created joints.
                 Use with :class:`newton.solvers.SolverVBD` with ``rigid_enable_yield_plasticity=True``.
@@ -6426,12 +6495,20 @@ class ModelBuilder:
         stretch_stiffness = 1.0e9 if stretch_stiffness is None else stretch_stiffness
         stretch_damping = 0.0 if stretch_damping is None else stretch_damping
 
+        # Shear defaults: inherit from stretch (preserves pre-6DOF isotropic linear behavior)
+        shear_stiffness = stretch_stiffness if shear_stiffness is None else shear_stiffness
+        shear_damping = stretch_damping if shear_damping is None else shear_damping
+
         # Bend defaults: 0.0 (users must explicitly set for bending resistance)
         bend_stiffness = 0.0 if bend_stiffness is None else bend_stiffness
         bend_damping = 0.0 if bend_damping is None else bend_damping
 
-        if stretch_stiffness < 0.0 or bend_stiffness < 0.0:
-            raise ValueError("add_rod_graph: stretch_stiffness and bend_stiffness must be >= 0")
+        # Twist defaults: inherit from bend
+        twist_stiffness = bend_stiffness if twist_stiffness is None else twist_stiffness
+        twist_damping = bend_damping if twist_damping is None else twist_damping
+
+        if stretch_stiffness < 0.0 or bend_stiffness < 0.0 or shear_stiffness < 0.0 or twist_stiffness < 0.0:
+            raise ValueError("add_rod_graph: stretch_stiffness, shear_stiffness, bend_stiffness, and twist_stiffness must be >= 0")
         if len(node_positions) < 2:
             raise ValueError("add_rod_graph: node_positions must contain at least 2 nodes")
         if len(edges) < 1:
@@ -6581,7 +6658,9 @@ class ModelBuilder:
                     L_child = edge_len[child_edge]
                     L_sym = 0.5 * (L_parent + L_child)
                     stretch_ke_eff = stretch_stiffness / L_sym
+                    shear_ke_eff = shear_stiffness / L_sym
                     bend_ke_eff = bend_stiffness / L_sym
+                    twist_ke_eff = twist_stiffness / L_sym
 
                     joint_counter += 1
                     joint_label = f"{label}_cable_{joint_counter}" if label else None
@@ -6591,10 +6670,14 @@ class ModelBuilder:
                         child=child_body,
                         parent_xform=parent_xform,
                         child_xform=child_xform,
-                        bend_stiffness=bend_ke_eff,
-                        bend_damping=bend_damping,
                         stretch_stiffness=stretch_ke_eff,
                         stretch_damping=stretch_damping,
+                        shear_stiffness=shear_ke_eff,
+                        shear_damping=shear_damping,
+                        bend_stiffness=bend_ke_eff,
+                        bend_damping=bend_damping,
+                        twist_stiffness=twist_ke_eff,
+                        twist_damping=twist_damping,
                         label=joint_label,
                         collision_filter_parent=True,
                         enabled=True,
@@ -6644,7 +6727,9 @@ class ModelBuilder:
                             L_child = edge_len[child_edge]
                             L_sym = 0.5 * (L_parent + L_child)
                             stretch_ke_eff = stretch_stiffness / L_sym
+                            shear_ke_eff = shear_stiffness / L_sym
                             bend_ke_eff = bend_stiffness / L_sym
+                            twist_ke_eff = twist_stiffness / L_sym
 
                             joint_counter += 1
                             joint_label = f"{label}_cable_{joint_counter}" if label else None
@@ -6654,10 +6739,14 @@ class ModelBuilder:
                                 child=child_body,
                                 parent_xform=parent_xform,
                                 child_xform=child_xform,
-                                bend_stiffness=bend_ke_eff,
-                                bend_damping=bend_damping,
                                 stretch_stiffness=stretch_ke_eff,
                                 stretch_damping=stretch_damping,
+                                shear_stiffness=shear_ke_eff,
+                                shear_damping=shear_damping,
+                                bend_stiffness=bend_ke_eff,
+                                bend_damping=bend_damping,
+                                twist_stiffness=twist_ke_eff,
+                                twist_damping=twist_damping,
                                 label=joint_label,
                                 collision_filter_parent=True,
                                 enabled=True,

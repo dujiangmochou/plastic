@@ -621,8 +621,10 @@ def evaluate_rigid_contact_from_collision(
 
     # Normal force: f = contact_ke * penetration
     n_outer = wp.outer(contact_normal, contact_normal)
-    f_total = contact_normal * (contact_ke * penetration_depth)
+    elastic_normal_load = contact_ke * penetration_depth
+    f_total = contact_normal * elastic_normal_load
     K_total = contact_ke * n_outer
+    normal_load = elastic_normal_load
 
     # Compute relative velocity for damping and friction
     v_rel = dx_rel / dt
@@ -631,13 +633,17 @@ def evaluate_rigid_contact_from_collision(
     # Damping only when compressing (v_n < 0, bodies approaching)
     if contact_kd > 0.0 and v_dot_n < 0.0:
         damping_coeff = contact_kd * contact_ke
-        damping_force = -damping_coeff * v_dot_n * contact_normal
+        damping_normal_load = -damping_coeff * v_dot_n
+        damping_force = damping_normal_load * contact_normal
         damping_hessian = (damping_coeff / dt) * n_outer
         f_total = f_total + damping_force
         K_total = K_total + damping_hessian
+        normal_load = normal_load + damping_normal_load
 
-    # Normal load for friction (elastic normal only)
-    normal_load = contact_ke * penetration_depth
+    # Normal load for friction (elastic + compressive damping contribution).
+    # Using effective compressive normal load reduces friction-cap jitter on
+    # small contact patches (e.g., thin rope against finger pads).
+    normal_load = wp.max(normal_load, wp.dot(f_total, contact_normal))
 
     # Friction forces (isotropic, no explicit tangent basis)
     if friction_mu > 0.0 and normal_load > 0.0:
@@ -762,18 +768,23 @@ def evaluate_body_particle_contact(
         body_contact_force_norm = penetration_depth * body_particle_contact_ke
         body_contact_force = n * body_contact_force_norm
         body_contact_hessian = body_particle_contact_ke * wp.outer(n, n)
+        normal_load = body_contact_force_norm
 
         # Combine body-particle friction and shape material friction using geometric mean.
         mu = wp.sqrt(friction_mu * shape_material_mu[shape_index])
 
         dx = particle_pos - particle_prev_pos
 
-        if wp.dot(n, dx) < 0.0:
+        v_dot_n = wp.dot(n, dx) / dt
+        if v_dot_n < 0.0:
             # Damping coefficient is scaled by contact stiffness (consistent with rigid-rigid)
             damping_coeff = body_particle_contact_kd * body_particle_contact_ke
+            damping_normal_load = -damping_coeff * v_dot_n
             damping_hessian = (damping_coeff / dt) * wp.outer(n, n)
             body_contact_hessian = body_contact_hessian + damping_hessian
             body_contact_force = body_contact_force - damping_hessian * dx
+            normal_load = normal_load + damping_normal_load
+
 
         # body velocity
         if body_q_prev:
@@ -803,7 +814,7 @@ def evaluate_body_particle_contact(
         # Friction using 3D projector approach (consistent with rigid-rigid contacts)
         eps_u = friction_epsilon * dt
         friction_force, friction_hessian = compute_projected_isotropic_friction(
-            mu, body_contact_force_norm, n, relative_translation, eps_u
+            mu, normal_load, n, relative_translation, eps_u
         )
         body_contact_force = body_contact_force + friction_force
         body_contact_hessian = body_contact_hessian + friction_hessian
@@ -982,7 +993,7 @@ def evaluate_joint_force_hessian(
     Indexing:
         ``joint_constraint_start[j]`` is a solver-owned start offset into the per-constraint arrays
         (``joint_penalty_k``, ``joint_penalty_kd``). The layout is:
-          - ``JointType.CABLE``: 2 scalars -> [stretch (linear), bend (angular)]
+          - ``JointType.CABLE``: 6 scalars -> [stretch, shear1, shear2, bend1, bend2, twist]
           - ``JointType.BALL``: 1 scalar  -> [linear]
           - ``JointType.FIXED``: 2 scalars -> [linear, angular]
           - ``JointType.REVOLUTE``: 3 scalars -> [linear, angular, ang_drive_limit]
@@ -1051,10 +1062,19 @@ def evaluate_joint_force_hessian(
     no_dahl = wp.vec3(0.0)
 
     if jt == JointType.CABLE:
-        k_stretch = joint_penalty_k[c_start]
-        k_bend = joint_penalty_k[c_start + 1]
-        kd_stretch = joint_penalty_kd[c_start]
-        kd_bend = joint_penalty_kd[c_start + 1]
+        # 6 DOFs: [stretch, shear1, shear2, bend1, bend2, twist]
+        k_stretch = joint_penalty_k[c_start + 0]
+        k_shear1 = joint_penalty_k[c_start + 1]
+        k_shear2 = joint_penalty_k[c_start + 2]
+        k_bend1 = joint_penalty_k[c_start + 3]
+        k_bend2 = joint_penalty_k[c_start + 4]
+        k_twist = joint_penalty_k[c_start + 5]
+        kd_stretch = joint_penalty_kd[c_start + 0]
+        kd_shear1 = joint_penalty_kd[c_start + 1]
+        kd_shear2 = joint_penalty_kd[c_start + 2]
+        kd_bend1 = joint_penalty_kd[c_start + 3]
+        kd_bend2 = joint_penalty_kd[c_start + 4]
+        kd_twist = joint_penalty_kd[c_start + 5]
 
         total_force = wp.vec3(0.0)
         total_torque = wp.vec3(0.0)
@@ -1062,29 +1082,25 @@ def evaluate_joint_force_hessian(
         total_H_al = wp.mat33(0.0)
         total_H_aa = wp.mat33(0.0)
 
-        if k_bend > 0.0:
-            sigma0 = joint_sigma_start[joint_index]
-            C_fric = joint_C_fric[joint_index]
-            bend_torque, bend_H_aa, _bend_kappa, _bend_J = evaluate_angular_constraint_force_hessian(
-                q_wp,
-                q_wc,
-                q_wp_rest,
-                q_wc_rest,
-                q_wp_prev,
-                q_wc_prev,
-                is_parent_body,
-                k_bend,
-                P_I,
-                sigma0,
-                C_fric,
-                kd_bend,
-                dt,
-            )
-            total_torque = total_torque + bend_torque
-            total_H_aa = total_H_aa + bend_H_aa
+        # Cable local basis in world for linear projector axes.
+        axis_x_w = wp.quat_rotate(q_wp, wp.vec3(1.0, 0.0, 0.0))
+        axis_y_w = wp.quat_rotate(q_wp, wp.vec3(0.0, 1.0, 0.0))
+        axis_z_w = wp.quat_rotate(q_wp, wp.vec3(0.0, 0.0, 1.0))
+        P_lin_stretch = wp.outer(axis_z_w, axis_z_w)
+        P_lin_shear1 = wp.outer(axis_x_w, axis_x_w)
+        P_lin_shear2 = wp.outer(axis_y_w, axis_y_w)
 
+        # Angular projector axes live in parent joint-local frame (same frame as kappa).
+        axis_x_local = wp.vec3(1.0, 0.0, 0.0)
+        axis_y_local = wp.vec3(0.0, 1.0, 0.0)
+        axis_z_local = wp.vec3(0.0, 0.0, 1.0)
+        P_ang_bend1 = wp.outer(axis_x_local, axis_x_local)
+        P_ang_bend2 = wp.outer(axis_y_local, axis_y_local)
+        P_ang_twist = wp.outer(axis_z_local, axis_z_local)
+
+        # Linear DOFs
         if k_stretch > 0.0:
-            f_s, t_s, Hll_s, Hal_s, Haa_s = evaluate_linear_constraint_force_hessian(
+            force_s, torque_s, Hll_s, Hal_s, Haa_s = evaluate_linear_constraint_force_hessian(
                 X_wp,
                 X_wc,
                 X_wp_prev,
@@ -1095,15 +1111,124 @@ def evaluate_joint_force_hessian(
                 child_com,
                 is_parent_body,
                 k_stretch,
-                P_I,
+                P_lin_stretch,
                 kd_stretch,
                 dt,
             )
-            total_force = total_force + f_s
-            total_torque = total_torque + t_s
+            total_force = total_force + force_s
+            total_torque = total_torque + torque_s
             total_H_ll = total_H_ll + Hll_s
             total_H_al = total_H_al + Hal_s
             total_H_aa = total_H_aa + Haa_s
+
+        if k_shear1 > 0.0:
+            force_sh1, torque_sh1, Hll_sh1, Hal_sh1, Haa_sh1 = evaluate_linear_constraint_force_hessian(
+                X_wp,
+                X_wc,
+                X_wp_prev,
+                X_wc_prev,
+                parent_pose,
+                child_pose,
+                parent_com,
+                child_com,
+                is_parent_body,
+                k_shear1,
+                P_lin_shear1,
+                kd_shear1,
+                dt,
+            )
+            total_force = total_force + force_sh1
+            total_torque = total_torque + torque_sh1
+            total_H_ll = total_H_ll + Hll_sh1
+            total_H_al = total_H_al + Hal_sh1
+            total_H_aa = total_H_aa + Haa_sh1
+
+        if k_shear2 > 0.0:
+            force_sh2, torque_sh2, Hll_sh2, Hal_sh2, Haa_sh2 = evaluate_linear_constraint_force_hessian(
+                X_wp,
+                X_wc,
+                X_wp_prev,
+                X_wc_prev,
+                parent_pose,
+                child_pose,
+                parent_com,
+                child_com,
+                is_parent_body,
+                k_shear2,
+                P_lin_shear2,
+                kd_shear2,
+                dt,
+            )
+            total_force = total_force + force_sh2
+            total_torque = total_torque + torque_sh2
+            total_H_ll = total_H_ll + Hll_sh2
+            total_H_al = total_H_al + Hal_sh2
+            total_H_aa = total_H_aa + Haa_sh2
+
+        # Angular DOFs
+        sigma0 = joint_sigma_start[joint_index]
+        C_fric = joint_C_fric[joint_index]
+
+        if k_bend1 > 0.0:
+            sigma0_b1 = wp.vec3(sigma0[0], 0.0, 0.0)
+            C_fric_b1 = wp.vec3(C_fric[0], 0.0, 0.0)
+            torque_b1, Haa_b1, kappa_b1, J_world_b1 = evaluate_angular_constraint_force_hessian(
+                q_wp,
+                q_wc,
+                q_wp_rest,
+                q_wc_rest,
+                q_wp_prev,
+                q_wc_prev,
+                is_parent_body,
+                k_bend1,
+                P_ang_bend1,
+                sigma0_b1,
+                C_fric_b1,
+                kd_bend1,
+                dt,
+            )
+            total_torque = total_torque + torque_b1
+            total_H_aa = total_H_aa + Haa_b1
+
+        if k_bend2 > 0.0:
+            sigma0_b2 = wp.vec3(0.0, sigma0[1], 0.0)
+            C_fric_b2 = wp.vec3(0.0, C_fric[1], 0.0)
+            torque_b2, Haa_b2, kappa_b2, J_world_b2 = evaluate_angular_constraint_force_hessian(
+                q_wp,
+                q_wc,
+                q_wp_rest,
+                q_wc_rest,
+                q_wp_prev,
+                q_wc_prev,
+                is_parent_body,
+                k_bend2,
+                P_ang_bend2,
+                sigma0_b2,
+                C_fric_b2,
+                kd_bend2,
+                dt,
+            )
+            total_torque = total_torque + torque_b2
+            total_H_aa = total_H_aa + Haa_b2
+
+        if k_twist > 0.0:
+            torque_tw, Haa_tw, kappa_tw, J_world_tw = evaluate_angular_constraint_force_hessian(
+                q_wp,
+                q_wc,
+                q_wp_rest,
+                q_wc_rest,
+                q_wp_prev,
+                q_wc_prev,
+                is_parent_body,
+                k_twist,
+                P_ang_twist,
+                no_dahl,
+                no_dahl,
+                kd_twist,
+                dt,
+            )
+            total_torque = total_torque + torque_tw
+            total_H_aa = total_H_aa + Haa_tw
 
         return total_force, total_torque, total_H_ll, total_H_al, total_H_aa
 
@@ -2033,9 +2158,10 @@ def compute_cable_dahl_parameters(
     eps_max = joint_eps_max[j]
     tau = joint_tau[j]
 
-    # Use the per-joint bend stiffness target (cap) from the solver constraint caps (constraint slot 1 for cables).
+    # Use the effective per-joint bend stiffness target (cap) from cable bend slots.
+    # Cable slot layout: [stretch, shear1, shear2, bend1, bend2, twist]
     c_start = joint_constraint_start[j]
-    k_bend_target = joint_penalty_k_max[c_start + 1]
+    k_bend_target = 0.5 * (joint_penalty_k_max[c_start + 3] + joint_penalty_k_max[c_start + 4])
 
     # Friction envelope: sigma_max = k_bend_target * eps_max.
 
@@ -2048,7 +2174,8 @@ def compute_cable_dahl_parameters(
     sigma_out = wp.vec3(0.0)
     C_fric_out = wp.vec3(0.0)
 
-    for axis in range(3):
+    # Dahl bending hysteresis is applied to bend components only (x/y in kappa), not twist (z).
+    for axis in range(2):
         kappa_i = kappa_now[axis]
         kappa_i_prev = kappa_prev[axis]
         sigma_i_prev = sigma_prev[axis]
@@ -2911,7 +3038,7 @@ def update_duals_joint(
     X_wc = body_q[child] * joint_X_c[j]
     X_wc_rest = body_q_rest[child] * joint_X_c[j]
 
-    # Cable joint: adaptive penalty for stretch and bend constraints
+    # Cable joint: adaptive penalty for 6 constraints (stretch, 2 shear, 2 bend, twist)
     if jt == JointType.CABLE:
         # Read joint frame rotations
         q_wp = wp.transform_get_rotation(X_wp)
@@ -2919,29 +3046,48 @@ def update_duals_joint(
         q_wp_rest = wp.transform_get_rotation(X_wp_rest)
         q_wc_rest = wp.transform_get_rotation(X_wc_rest)
 
-        # Compute scalar violation magnitudes used for penalty growth.
-        # Stretch uses meters residual magnitude ||x_c - x_p|| to update an effective [N/m] stiffness.
+        # Compute linear violation magnitudes along cable local axes.
         x_p = wp.transform_get_translation(X_wp)
         x_c = wp.transform_get_translation(X_wc)
-        C_stretch = wp.length(x_c - x_p)
+        C_vec = x_c - x_p
+        R_wp = wp.quat_to_matrix(q_wp)
+        C_local = wp.transpose(R_wp) * C_vec
+        C_shear1 = wp.abs(C_local[0])
+        C_shear2 = wp.abs(C_local[1])
+        C_stretch = wp.abs(C_local[2])
 
-        # Compute bend constraint violation (rotation vector magnitude)
+        # Compute angular violation magnitudes in parent-local kappa components.
         kappa = cable_get_kappa(q_wp, q_wc, q_wp_rest, q_wc_rest)
-        C_bend = wp.length(kappa)
+        C_bend1 = wp.abs(kappa[0])
+        C_bend2 = wp.abs(kappa[1])
+        C_twist = wp.abs(kappa[2])
 
-        # Update stretch penalty (constraint slot 0)
-        stretch_idx = c_start
-        stiffness_stretch = joint_penalty_k_max[stretch_idx]
-        k_stretch = joint_penalty_k[stretch_idx]
-        k_stretch_new = wp.min(k_stretch + beta * C_stretch, stiffness_stretch)
-        joint_penalty_k[stretch_idx] = k_stretch_new
+        # Update slots explicitly to keep per-DOF adaptation independent.
+        idx_stretch = c_start + 0
+        idx_shear1 = c_start + 1
+        idx_shear2 = c_start + 2
+        idx_bend1 = c_start + 3
+        idx_bend2 = c_start + 4
+        idx_twist = c_start + 5
 
-        # Update bend penalty (constraint slot 1)
-        bend_idx = c_start + 1
-        stiffness_bend = joint_penalty_k_max[bend_idx]
-        k_bend = joint_penalty_k[bend_idx]
-        k_bend_new = wp.min(k_bend + beta * C_bend, stiffness_bend)
-        joint_penalty_k[bend_idx] = k_bend_new
+        joint_penalty_k[idx_stretch] = wp.min(
+            joint_penalty_k[idx_stretch] + beta * C_stretch, joint_penalty_k_max[idx_stretch]
+        )
+        joint_penalty_k[idx_shear1] = wp.min(
+            joint_penalty_k[idx_shear1] + beta * C_shear1, joint_penalty_k_max[idx_shear1]
+        )
+        joint_penalty_k[idx_shear2] = wp.min(
+            joint_penalty_k[idx_shear2] + beta * C_shear2, joint_penalty_k_max[idx_shear2]
+        )
+        joint_penalty_k[idx_bend1] = wp.min(
+            joint_penalty_k[idx_bend1] + beta * C_bend1, joint_penalty_k_max[idx_bend1]
+        )
+        joint_penalty_k[idx_bend2] = wp.min(
+            joint_penalty_k[idx_bend2] + beta * C_bend2, joint_penalty_k_max[idx_bend2]
+        )
+        joint_penalty_k[idx_twist] = wp.min(
+            joint_penalty_k[idx_twist] + beta * C_twist, joint_penalty_k_max[idx_twist]
+        )
         return
 
     # BALL joint: update isotropic linear anchor-coincidence penalty (single scalar).
@@ -3324,6 +3470,274 @@ def update_duals_body_particle_contacts(
 # Post-iteration kernels (after all iterations)
 # -----------------------------
 @wp.kernel
+def compute_joint_drive_torque(
+    dt: float,
+    joint_type: wp.array(dtype=int),
+    joint_enabled: wp.array(dtype=bool),
+    joint_parent: wp.array(dtype=int),
+    joint_child: wp.array(dtype=int),
+    joint_X_p: wp.array(dtype=wp.transform),
+    joint_X_c: wp.array(dtype=wp.transform),
+    joint_axis: wp.array(dtype=wp.vec3),
+    joint_qd_start: wp.array(dtype=int),
+    joint_constraint_start: wp.array(dtype=int),
+    joint_penalty_k: wp.array(dtype=float),
+    body_q: wp.array(dtype=wp.transform),
+    body_q_prev: wp.array(dtype=wp.transform),
+    body_q_rest: wp.array(dtype=wp.transform),
+    joint_dof_dim: wp.array(dtype=int, ndim=2),
+    joint_rest_angle: wp.array(dtype=float),
+    joint_target_ke: wp.array(dtype=float),
+    joint_target_kd: wp.array(dtype=float),
+    joint_target_pos: wp.array(dtype=float),
+    joint_target_vel: wp.array(dtype=float),
+    joint_limit_lower: wp.array(dtype=float),
+    joint_limit_upper: wp.array(dtype=float),
+    joint_limit_ke: wp.array(dtype=float),
+    joint_limit_kd: wp.array(dtype=float),
+    joint_drive_tau: wp.array(dtype=float),
+):
+    """Estimate per-DOF drive/limit generalized effort using the same AVBD drive formulas.
+
+    The output is the scalar effort applied along each free DOF axis:
+      - revolute / angular DOF: N*m
+      - prismatic / linear DOF: N
+
+    Only joints with explicit drive/limit terms (REVOLUTE, PRISMATIC, D6) write values.
+    Other joint types leave their entries untouched (caller should zero the buffer first).
+    """
+    j = wp.tid()
+
+    if not joint_enabled[j]:
+        return
+
+    jt = joint_type[j]
+    if jt != JointType.REVOLUTE and jt != JointType.PRISMATIC and jt != JointType.D6:
+        return
+
+    child = joint_child[j]
+    if child < 0:
+        return
+
+    parent = joint_parent[j]
+
+    X_pj = joint_X_p[j]
+    X_cj = joint_X_c[j]
+
+    if parent >= 0:
+        parent_pose = body_q[parent]
+        parent_pose_prev = body_q_prev[parent]
+        parent_pose_rest = body_q_rest[parent]
+    else:
+        parent_pose = wp.transform(wp.vec3(0.0), wp.quat_identity())
+        parent_pose_prev = parent_pose
+        parent_pose_rest = parent_pose
+
+    child_pose = body_q[child]
+    child_pose_prev = body_q_prev[child]
+    child_pose_rest = body_q_rest[child]
+
+    X_wp = parent_pose * X_pj
+    X_wc = child_pose * X_cj
+    X_wp_prev = parent_pose_prev * X_pj
+    X_wc_prev = child_pose_prev * X_cj
+    X_wp_rest = parent_pose_rest * X_pj
+    X_wc_rest = child_pose_rest * X_cj
+
+    q_wp = wp.transform_get_rotation(X_wp)
+    q_wc = wp.transform_get_rotation(X_wc)
+    q_wp_prev = wp.transform_get_rotation(X_wp_prev)
+    q_wc_prev = wp.transform_get_rotation(X_wc_prev)
+    q_wp_rest = wp.transform_get_rotation(X_wp_rest)
+    q_wc_rest = wp.transform_get_rotation(X_wc_rest)
+
+    x_wp = wp.transform_get_translation(X_wp)
+    x_wc = wp.transform_get_translation(X_wc)
+    x_wp_prev = wp.transform_get_translation(X_wp_prev)
+    x_wc_prev = wp.transform_get_translation(X_wc_prev)
+
+    qd_start = joint_qd_start[j]
+    c_start = joint_constraint_start[j]
+    inv_dt = 1.0 / dt
+
+    if jt == JointType.REVOLUTE:
+        dof_idx = qd_start
+        avbd_ke = joint_penalty_k[c_start + 2]
+
+        model_drive_ke = joint_target_ke[dof_idx]
+        drive_kd = joint_target_kd[dof_idx]
+        target_pos = joint_target_pos[dof_idx]
+        target_vel = joint_target_vel[dof_idx]
+        lim_lower = joint_limit_lower[dof_idx]
+        lim_upper = joint_limit_upper[dof_idx]
+        model_limit_ke = joint_limit_ke[dof_idx]
+        lim_kd = joint_limit_kd[dof_idx]
+
+        has_drive = model_drive_ke > 0.0 or drive_kd > 0.0
+        has_limits = model_limit_ke > 0.0 and (lim_lower > -MAXVAL or lim_upper < MAXVAL)
+        if not (has_drive or has_limits):
+            return
+
+        drive_ke = wp.min(avbd_ke, model_drive_ke)
+        lim_ke = wp.min(avbd_ke, model_limit_ke)
+
+        kappa, _J_world = compute_kappa_and_jacobian(q_wp, q_wc, q_wp_rest, q_wc_rest)
+        omega_p = quat_velocity(q_wp, q_wp_prev, dt)
+        omega_c = quat_velocity(q_wc, q_wc_prev, dt)
+        dkappa_dt = compute_kappa_dot_analytic(q_wp, q_wc, q_wp_rest, q_wc_rest, omega_p, omega_c, kappa)
+
+        a = wp.normalize(joint_axis[dof_idx])
+        theta = wp.dot(kappa, a)
+        theta_abs = theta + joint_rest_angle[dof_idx]
+        dtheta_dt = wp.dot(dkappa_dt, a)
+
+        mode, err_pos = resolve_drive_limit_mode(theta_abs, target_pos, lim_lower, lim_upper, has_drive, has_limits)
+
+        effort = float(0.0)
+        if mode == _DRIVE_LIMIT_MODE_LIMIT_LOWER or mode == _DRIVE_LIMIT_MODE_LIMIT_UPPER:
+            lim_d = lim_kd * lim_ke
+            effort = lim_ke * err_pos + lim_d * dtheta_dt
+        elif mode == _DRIVE_LIMIT_MODE_DRIVE:
+            drive_d = drive_kd * drive_ke
+            vel_err = dtheta_dt - target_vel
+            effort = drive_ke * err_pos + drive_d * vel_err
+
+        joint_drive_tau[dof_idx] = effort
+        return
+
+    if jt == JointType.PRISMATIC:
+        dof_idx = qd_start
+        avbd_ke = joint_penalty_k[c_start + 2]
+
+        model_drive_ke = joint_target_ke[dof_idx]
+        drive_kd = joint_target_kd[dof_idx]
+        target_pos = joint_target_pos[dof_idx]
+        target_vel = joint_target_vel[dof_idx]
+        lim_lower = joint_limit_lower[dof_idx]
+        lim_upper = joint_limit_upper[dof_idx]
+        model_limit_ke = joint_limit_ke[dof_idx]
+        lim_kd = joint_limit_kd[dof_idx]
+
+        has_drive = model_drive_ke > 0.0 or drive_kd > 0.0
+        has_limits = model_limit_ke > 0.0 and (lim_lower > -MAXVAL or lim_upper < MAXVAL)
+        if not (has_drive or has_limits):
+            return
+
+        drive_ke = wp.min(avbd_ke, model_drive_ke)
+        lim_ke = wp.min(avbd_ke, model_limit_ke)
+
+        axis_w = wp.normalize(wp.quat_rotate(q_wp, joint_axis[dof_idx]))
+        d_along = wp.dot(x_wc - x_wp, axis_w)
+        d_along_prev = wp.dot(x_wc_prev - x_wp_prev, axis_w)
+        dd_dt = (d_along - d_along_prev) * inv_dt
+
+        mode, err_pos = resolve_drive_limit_mode(d_along, target_pos, lim_lower, lim_upper, has_drive, has_limits)
+
+        effort = float(0.0)
+        if mode == _DRIVE_LIMIT_MODE_LIMIT_LOWER or mode == _DRIVE_LIMIT_MODE_LIMIT_UPPER:
+            lim_d = lim_kd * lim_ke
+            effort = lim_ke * err_pos + lim_d * dd_dt
+        elif mode == _DRIVE_LIMIT_MODE_DRIVE:
+            drive_d = drive_kd * drive_ke
+            vel_err = dd_dt - target_vel
+            effort = drive_ke * err_pos + drive_d * vel_err
+
+        joint_drive_tau[dof_idx] = effort
+        return
+
+    # D6: free linear and angular DOFs each have a shared drive/limit scalar slot.
+    lin_count = joint_dof_dim[j, 0]
+    ang_count = joint_dof_dim[j, 1]
+
+    if lin_count > 0:
+        for ai in range(3):
+            if ai < lin_count:
+                dof_idx = qd_start + ai
+                avbd_ke = joint_penalty_k[c_start + 2 + ai]
+
+                model_drive_ke = joint_target_ke[dof_idx]
+                drive_kd = joint_target_kd[dof_idx]
+                target_pos = joint_target_pos[dof_idx]
+                target_vel = joint_target_vel[dof_idx]
+                lim_lower = joint_limit_lower[dof_idx]
+                lim_upper = joint_limit_upper[dof_idx]
+                model_limit_ke = joint_limit_ke[dof_idx]
+                lim_kd = joint_limit_kd[dof_idx]
+
+                has_drive = model_drive_ke > 0.0 or drive_kd > 0.0
+                has_limits = model_limit_ke > 0.0 and (lim_lower > -MAXVAL or lim_upper < MAXVAL)
+                if has_drive or has_limits:
+                    drive_ke = wp.min(avbd_ke, model_drive_ke)
+                    lim_ke = wp.min(avbd_ke, model_limit_ke)
+
+                    axis_w = wp.normalize(wp.quat_rotate(q_wp, joint_axis[dof_idx]))
+                    d_along = wp.dot(x_wc - x_wp, axis_w)
+                    d_along_prev = wp.dot(x_wc_prev - x_wp_prev, axis_w)
+                    dd_dt = (d_along - d_along_prev) * inv_dt
+
+                    mode, err_pos = resolve_drive_limit_mode(
+                        d_along, target_pos, lim_lower, lim_upper, has_drive, has_limits
+                    )
+
+                    effort = float(0.0)
+                    if mode == _DRIVE_LIMIT_MODE_LIMIT_LOWER or mode == _DRIVE_LIMIT_MODE_LIMIT_UPPER:
+                        lim_d = lim_kd * lim_ke
+                        effort = lim_ke * err_pos + lim_d * dd_dt
+                    elif mode == _DRIVE_LIMIT_MODE_DRIVE:
+                        drive_d = drive_kd * drive_ke
+                        vel_err = dd_dt - target_vel
+                        effort = drive_ke * err_pos + drive_d * vel_err
+
+                    joint_drive_tau[dof_idx] = effort
+
+    if ang_count > 0:
+        kappa, _J_world = compute_kappa_and_jacobian(q_wp, q_wc, q_wp_rest, q_wc_rest)
+        omega_p = quat_velocity(q_wp, q_wp_prev, dt)
+        omega_c = quat_velocity(q_wc, q_wc_prev, dt)
+        dkappa_dt = compute_kappa_dot_analytic(q_wp, q_wc, q_wp_rest, q_wc_rest, omega_p, omega_c, kappa)
+
+        for ai in range(3):
+            if ai < ang_count:
+                dof_idx = qd_start + lin_count + ai
+                avbd_ke = joint_penalty_k[c_start + 2 + lin_count + ai]
+
+                model_drive_ke = joint_target_ke[dof_idx]
+                drive_kd = joint_target_kd[dof_idx]
+                target_pos = joint_target_pos[dof_idx]
+                target_vel = joint_target_vel[dof_idx]
+                lim_lower = joint_limit_lower[dof_idx]
+                lim_upper = joint_limit_upper[dof_idx]
+                model_limit_ke = joint_limit_ke[dof_idx]
+                lim_kd = joint_limit_kd[dof_idx]
+
+                has_drive = model_drive_ke > 0.0 or drive_kd > 0.0
+                has_limits = model_limit_ke > 0.0 and (lim_lower > -MAXVAL or lim_upper < MAXVAL)
+                if has_drive or has_limits:
+                    drive_ke = wp.min(avbd_ke, model_drive_ke)
+                    lim_ke = wp.min(avbd_ke, model_limit_ke)
+
+                    a = wp.normalize(joint_axis[dof_idx])
+                    theta = wp.dot(kappa, a)
+                    theta_abs = theta + joint_rest_angle[dof_idx]
+                    dtheta_dt = wp.dot(dkappa_dt, a)
+
+                    mode, err_pos = resolve_drive_limit_mode(
+                        theta_abs, target_pos, lim_lower, lim_upper, has_drive, has_limits
+                    )
+
+                    effort = float(0.0)
+                    if mode == _DRIVE_LIMIT_MODE_LIMIT_LOWER or mode == _DRIVE_LIMIT_MODE_LIMIT_UPPER:
+                        lim_d = lim_kd * lim_ke
+                        effort = lim_ke * err_pos + lim_d * dtheta_dt
+                    elif mode == _DRIVE_LIMIT_MODE_DRIVE:
+                        drive_d = drive_kd * drive_ke
+                        vel_err = dtheta_dt - target_vel
+                        effort = drive_ke * err_pos + drive_d * vel_err
+
+                    joint_drive_tau[dof_idx] = effort
+
+
+@wp.kernel
 def update_body_velocity(
     dt: float,
     body_q: wp.array(dtype=wp.transform),
@@ -3465,9 +3879,10 @@ def update_cable_dahl_state(
     eps_max = joint_eps_max[j]  # Maximum persistent strain [rad]
     tau = joint_tau[j]  # Memory decay length [rad]
 
-    # Bend stiffness target (cap) is stored in constraint slot 1 for cable joints.
+    # Bend stiffness target (cap) is stored in cable bend slots.
+    # Cable slot layout: [stretch, shear1, shear2, bend1, bend2, twist]
     c_start = joint_constraint_start[j]
-    k_bend_target = joint_penalty_k_max[c_start + 1]  # [N*m]
+    k_bend_target = 0.5 * (joint_penalty_k_max[c_start + 3] + joint_penalty_k_max[c_start + 4])  # [N*m]
 
     # Friction envelope: sigma_max = k_bend_target * eps_max.
     sigma_max = k_bend_target * eps_max  # [N*m]
@@ -3479,11 +3894,11 @@ def update_cable_dahl_state(
         joint_dkappa_prev[j] = kappa_final - kappa_old  # store Delta kappa
         return
 
-    # Update each component independently (3 separate hysteresis loops)
+    # Update bend components independently (2 separate hysteresis loops: x/y).
     sigma_final_out = wp.vec3(0.0)
     d_kappa_out = wp.vec3(0.0)
 
-    for axis in range(3):
+    for axis in range(2):
         # Get component values
         kappa_i_final = kappa_final[axis]
         kappa_i_prev = kappa_old[axis]
