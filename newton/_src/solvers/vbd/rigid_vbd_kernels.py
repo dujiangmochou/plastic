@@ -330,6 +330,7 @@ def evaluate_angular_constraint_force_hessian(
     is_parent: bool,
     k_eff: float,
     P: wp.mat33,
+    kappa_plastic: wp.vec3,
     sigma0: wp.vec3,
     C_fric: wp.vec3,
     damping: float,
@@ -355,10 +356,13 @@ def evaluate_angular_constraint_force_hessian(
     """
     inv_dt = 1.0 / dt
 
-    kappa_now_vec = cable_get_kappa(q_wp, q_wc, q_wp_rest, q_wc_rest)
+    kappa_total_vec = cable_get_kappa(q_wp, q_wc, q_wp_rest, q_wc_rest)
+    # Plastic curvature shifts the elastic reference but does not change the Jacobian
+    # of the geometric curvature with respect to body orientations.
+    kappa_now_vec = kappa_total_vec - kappa_plastic
     kappa_perp = P * kappa_now_vec
 
-    Jr_inv = compute_right_jacobian_inverse(kappa_now_vec)
+    Jr_inv = compute_right_jacobian_inverse(kappa_total_vec)
     R_wp = wp.quat_to_matrix(q_wp)
 
     q_rel = wp.quat_inverse(q_wp) * q_wc
@@ -386,7 +390,7 @@ def evaluate_angular_constraint_force_hessian(
         omega_c_world = quat_velocity(q_wc, q_wc_prev, dt)
 
         dkappa_dt_vec = compute_kappa_dot_analytic(
-            q_wp, q_wc, q_wp_rest, q_wc_rest, omega_p_world, omega_c_world, kappa_now_vec
+            q_wp, q_wc, q_wp_rest, q_wc_rest, omega_p_world, omega_c_world, kappa_total_vec
         )
         dkappa_perp = P * dkappa_dt_vec
         f_damp_local = (damping * k_eff) * dkappa_perp
@@ -969,6 +973,7 @@ def evaluate_joint_force_hessian(
     joint_constraint_start: wp.array(dtype=int),
     joint_penalty_k: wp.array(dtype=float),
     joint_penalty_kd: wp.array(dtype=float),
+    joint_kappa_plastic: wp.array(dtype=wp.vec3),
     joint_sigma_start: wp.array(dtype=wp.vec3),
     joint_C_fric: wp.array(dtype=wp.vec3),
     # Drive parameters (DOF-indexed via joint_qd_start)
@@ -1059,6 +1064,7 @@ def evaluate_joint_force_hessian(
     q_wc_prev = wp.transform_get_rotation(X_wc_prev)
 
     P_I = wp.identity(3, float)
+    no_plastic = wp.vec3(0.0)
     no_dahl = wp.vec3(0.0)
 
     if jt == JointType.CABLE:
@@ -1166,6 +1172,7 @@ def evaluate_joint_force_hessian(
             total_H_aa = total_H_aa + Haa_sh2
 
         # Angular DOFs
+        kappa_plastic = joint_kappa_plastic[joint_index]
         sigma0 = joint_sigma_start[joint_index]
         C_fric = joint_C_fric[joint_index]
 
@@ -1182,6 +1189,7 @@ def evaluate_joint_force_hessian(
                 is_parent_body,
                 k_bend1,
                 P_ang_bend1,
+                kappa_plastic,
                 sigma0_b1,
                 C_fric_b1,
                 kd_bend1,
@@ -1203,6 +1211,7 @@ def evaluate_joint_force_hessian(
                 is_parent_body,
                 k_bend2,
                 P_ang_bend2,
+                kappa_plastic,
                 sigma0_b2,
                 C_fric_b2,
                 kd_bend2,
@@ -1222,6 +1231,7 @@ def evaluate_joint_force_hessian(
                 is_parent_body,
                 k_twist,
                 P_ang_twist,
+                kappa_plastic,
                 no_dahl,
                 no_dahl,
                 kd_twist,
@@ -1292,6 +1302,7 @@ def evaluate_joint_force_hessian(
                 is_parent_body,
                 k_ang,
                 P_I,
+                no_plastic,
                 no_dahl,
                 no_dahl,
                 kd_ang,
@@ -1351,6 +1362,7 @@ def evaluate_joint_force_hessian(
                 is_parent_body,
                 k_ang,
                 P_ang,
+                no_plastic,
                 no_dahl,
                 no_dahl,
                 kd_ang,
@@ -1458,6 +1470,7 @@ def evaluate_joint_force_hessian(
                 is_parent_body,
                 k_ang,
                 P_ang,
+                no_plastic,
                 no_dahl,
                 no_dahl,
                 kd_ang,
@@ -1598,6 +1611,7 @@ def evaluate_joint_force_hessian(
                 is_parent_body,
                 k_ang,
                 P_ang,
+                no_plastic,
                 no_dahl,
                 no_dahl,
                 kd_ang,
@@ -2090,6 +2104,7 @@ def compute_cable_dahl_parameters(
     joint_penalty_k_max: wp.array(dtype=float),
     body_q: wp.array(dtype=wp.transform),
     body_q_rest: wp.array(dtype=wp.transform),
+    joint_kappa_plastic: wp.array(dtype=wp.vec3),
     joint_sigma_prev: wp.array(dtype=wp.vec3),
     joint_kappa_prev: wp.array(dtype=wp.vec3),
     joint_dkappa_prev: wp.array(dtype=wp.vec3),
@@ -2146,8 +2161,9 @@ def compute_cable_dahl_parameters(
     q_wp_rest = wp.transform_get_rotation(X_wp_rest)
     q_wc_rest = wp.transform_get_rotation(X_wc_rest)
 
-    # Compute current curvature vector at beginning-of-step (predicted state)
-    kappa_now = cable_get_kappa(q_wp, q_wc, q_wp_rest, q_wc_rest)
+    # Compute current elastic curvature at beginning-of-step (predicted state).
+    kappa_total = cable_get_kappa(q_wp, q_wc, q_wp_rest, q_wc_rest)
+    kappa_now = kappa_total - joint_kappa_plastic[j]
 
     # Read previous state (from last converged timestep)
     kappa_prev = joint_kappa_prev[j]
@@ -2655,6 +2671,7 @@ def solve_rigid_body(
     # AVBD per-constraint penalty state (scalar constraints indexed via joint_constraint_start)
     joint_penalty_k: wp.array(dtype=float),
     joint_penalty_kd: wp.array(dtype=float),
+    joint_kappa_plastic: wp.array(dtype=wp.vec3),
     # Dahl hysteresis parameters (frozen for this timestep, component-wise vec3 per joint)
     joint_sigma_start: wp.array(dtype=wp.vec3),
     joint_C_fric: wp.array(dtype=wp.vec3),
@@ -2710,6 +2727,7 @@ def solve_rigid_body(
         adjacency: Body-joint adjacency (CSR format).
         joint_*: Joint configuration arrays.
         joint_penalty_k: AVBD per-constraint penalty stiffness (one scalar per solver constraint component).
+        joint_kappa_plastic: Per-joint plastic curvature offsets applied to cable angular constraints.
         joint_sigma_start: Dahl hysteresis state at start of step.
         joint_C_fric: Dahl friction configuration per joint.
         external_forces: External linear forces from rigid contacts.
@@ -2825,6 +2843,7 @@ def solve_rigid_body(
             joint_constraint_start,
             joint_penalty_k,
             joint_penalty_kd,
+            joint_kappa_plastic,
             joint_sigma_start,
             joint_C_fric,
             joint_target_ke,
@@ -2947,6 +2966,7 @@ def update_duals_joint(
     joint_qd_start: wp.array(dtype=int),
     joint_constraint_start: wp.array(dtype=int),
     joint_penalty_k_max: wp.array(dtype=float),
+    joint_kappa_plastic: wp.array(dtype=wp.vec3),
     body_q: wp.array(dtype=wp.transform),
     body_q_rest: wp.array(dtype=wp.transform),
     beta: float,
@@ -2991,6 +3011,7 @@ def update_duals_joint(
         joint_qd_start: Joint DOF start indices (used to index into joint_axis)
         joint_constraint_start: Start index per joint in the solver constraint layout
         joint_penalty_k_max: Per-constraint stiffness cap (used for penalty clamping)
+        joint_kappa_plastic: Per-joint plastic curvature offsets used to evaluate elastic cable violation
         body_q: Current body transforms (world)
         body_q_rest: Rest body transforms (world)
         beta: Adaptation rate
@@ -3056,8 +3077,9 @@ def update_duals_joint(
         C_shear2 = wp.abs(C_local[1])
         C_stretch = wp.abs(C_local[2])
 
-        # Compute angular violation magnitudes in parent-local kappa components.
-        kappa = cable_get_kappa(q_wp, q_wc, q_wp_rest, q_wc_rest)
+        # Compute angular violation magnitudes in parent-local elastic kappa components.
+        kappa_total = cable_get_kappa(q_wp, q_wc, q_wp_rest, q_wc_rest)
+        kappa = kappa_total - joint_kappa_plastic[j]
         C_bend1 = wp.abs(kappa[0])
         C_bend2 = wp.abs(kappa[1])
         C_twist = wp.abs(kappa[2])
@@ -3802,6 +3824,10 @@ def update_cable_dahl_state(
     # Body states (final, after solver convergence)
     body_q: wp.array(dtype=wp.transform),
     body_q_rest: wp.array(dtype=wp.transform),
+    # Plasticity state (per-joint)
+    joint_kappa_plastic: wp.array(dtype=wp.vec3),  # input/output
+    joint_yield_bend: wp.array(dtype=float),
+    joint_kappa_elastic_effective: wp.array(dtype=wp.vec3),  # output
     # Dahl model parameters (PER-JOINT arrays, isotropic)
     joint_eps_max: wp.array(dtype=float),
     joint_tau: wp.array(dtype=float),
@@ -3811,10 +3837,13 @@ def update_cable_dahl_state(
     joint_dkappa_prev: wp.array(dtype=wp.vec3),  # input/output (stores Delta kappa)
 ):
     """
-    Post-iteration kernel: update Dahl hysteresis state after solver convergence (component-wise).
+    Post-iteration kernel: update cable plasticity and Dahl hysteresis state after convergence.
 
-    Stores final curvature, friction stress, and curvature Delta kappa for the next step. Each
-    curvature component (x, y, z) is updated independently to preserve path-dependent memory.
+    The update order is:
+      1. Compute geometric cable curvature from final body transforms.
+      2. Convert to elastic curvature by subtracting persistent plastic curvature.
+      3. Apply optional bend-yield update (x/y components only) to accumulate plastic curvature.
+      4. Update Dahl hysteresis memory using the elastic curvature.
 
     Args:
         joint_type: Joint type (only updates for cable joints)
@@ -3824,8 +3853,11 @@ def update_cable_dahl_state(
         joint_penalty_k_max: Per-constraint stiffness cap; for cables, bend cap stores effective per-joint bend stiffness [N*m]
         body_q: Final body transforms (after convergence)
         body_q_rest: Rest body transforms
+        joint_kappa_plastic: Persistent plastic curvature [rad], updated in-place.
+        joint_yield_bend: Yield threshold for bend magnitude [rad]. Non-positive means no yield update.
+        joint_kappa_elastic_effective: Output elastic curvature after plastic update [rad].
         joint_sigma_prev: Friction stress state (read old, write new), wp.vec3 per joint
-        joint_kappa_prev: Curvature state (read old, write new), wp.vec3 per joint
+        joint_kappa_prev: Elastic curvature state used by Dahl memory (read old, write new), wp.vec3 per joint
         joint_dkappa_prev: Delta-kappa state (write new), wp.vec3 per joint
         joint_eps_max: Maximum persistent strain [rad] (scalar per joint)
         joint_tau: Memory decay length [rad] (scalar per joint)
@@ -3834,6 +3866,7 @@ def update_cable_dahl_state(
 
     # Only update cable joints
     if joint_type[j] != JointType.CABLE:
+        joint_kappa_elastic_effective[j] = wp.vec3(0.0)
         return
 
     # Get parent and child body indices
@@ -3842,6 +3875,7 @@ def update_cable_dahl_state(
 
     # World-parent joints are valid; child body must exist.
     if child < 0:
+        joint_kappa_elastic_effective[j] = wp.vec3(0.0)
         return
 
     # Compute joint frames in world space (final state)
@@ -3859,19 +3893,39 @@ def update_cable_dahl_state(
     q_wp_rest = wp.transform_get_rotation(X_wp_rest)
     q_wc_rest = wp.transform_get_rotation(X_wc_rest)
 
-    # Compute final curvature vector at end of timestep
-    kappa_final = cable_get_kappa(q_wp, q_wc, q_wp_rest, q_wc_rest)
+    # Compute final geometric curvature vector at end of timestep.
+    kappa_total_final = cable_get_kappa(q_wp, q_wc, q_wp_rest, q_wc_rest)
+    kappa_plastic_old = joint_kappa_plastic[j]
+
+    # Elastic curvature drives joint force/Hessian and Dahl memory.
+    kappa_elastic_final = kappa_total_final - kappa_plastic_old
+
+    # Optional yield update: accumulate plastic bend so effective elastic bend is clamped to +/-yield.
+    yield_bend = joint_yield_bend[j]
+    kappa_plastic_new = kappa_plastic_old
+    if yield_bend > 0.0:
+        for axis in range(2):
+            kappa_i = kappa_elastic_final[axis]
+            abs_kappa_i = wp.abs(kappa_i)
+            if abs_kappa_i > yield_bend:
+                sign_i = 1.0 if kappa_i >= 0.0 else -1.0
+                delta = abs_kappa_i - yield_bend
+                kappa_plastic_new[axis] = kappa_plastic_new[axis] + sign_i * delta
+                kappa_elastic_final[axis] = sign_i * yield_bend
+
+    joint_kappa_plastic[j] = kappa_plastic_new
+    joint_kappa_elastic_effective[j] = kappa_elastic_final
 
     if not joint_enabled[j]:
         # Refresh Dahl state to current configuration with zero preload so that
         # re-enabling the joint does not see a stale kappa delta.
-        joint_kappa_prev[j] = kappa_final
+        joint_kappa_prev[j] = kappa_elastic_final
         joint_sigma_prev[j] = wp.vec3(0.0)
         joint_dkappa_prev[j] = wp.vec3(0.0)
         return
 
     # Read stored Dahl state (component-wise vectors)
-    kappa_old = joint_kappa_prev[j]  # stored curvature
+    kappa_old = joint_kappa_prev[j]  # stored elastic curvature
     d_kappa_old = joint_dkappa_prev[j]  # stored Delta kappa
     sigma_old = joint_sigma_prev[j]  # stored friction stress
 
@@ -3890,8 +3944,8 @@ def update_cable_dahl_state(
     # Early-out: disable friction if envelope is zero/invalid
     if sigma_max <= 0.0 or tau <= 0.0:
         joint_sigma_prev[j] = wp.vec3(0.0)
-        joint_kappa_prev[j] = kappa_final
-        joint_dkappa_prev[j] = kappa_final - kappa_old  # store Delta kappa
+        joint_kappa_prev[j] = kappa_elastic_final
+        joint_dkappa_prev[j] = kappa_elastic_final - kappa_old  # store Delta kappa
         return
 
     # Update bend components independently (2 separate hysteresis loops: x/y).
@@ -3900,7 +3954,7 @@ def update_cable_dahl_state(
 
     for axis in range(2):
         # Get component values
-        kappa_i_final = kappa_final[axis]
+        kappa_i_final = kappa_elastic_final[axis]
         kappa_i_prev = kappa_old[axis]
         d_kappa_i_prev = d_kappa_old[axis]
         sigma_i_prev = sigma_old[axis]
@@ -3928,7 +3982,7 @@ def update_cable_dahl_state(
 
     # Store final vector state for next timestep
     joint_sigma_prev[j] = sigma_final_out
-    joint_kappa_prev[j] = kappa_final
+    joint_kappa_prev[j] = kappa_elastic_final
     joint_dkappa_prev[j] = d_kappa_out
 
 

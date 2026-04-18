@@ -641,7 +641,9 @@ class SolverVBD(SolverBase):
         # Cable joint plasticity state (Dahl friction and yield surface plasticity)
         # This state is needed even in external rigid solver mode for cable plasticity.
         # -------------------------------------------------------------
-        if model.joint_count > 0 and (rigid_enable_dahl_friction or rigid_enable_yield_plasticity):
+        if model.joint_count > 0:
+            # Allocate cable plasticity buffers for all jointed models so rigid AVBD
+            # kernels can always receive valid arrays; feature flags control updates.
             # Initialize Dahl and plasticity state if not already initialized above
             if not hasattr(self, "joint_sigma_prev"):
                 # Dahl friction model (cable bending plasticity)
@@ -671,6 +673,7 @@ class SolverVBD(SolverBase):
 
             # Yield surface plasticity state (plastic curvature)
             self.joint_kappa_plastic_prev = wp.zeros(model.joint_count, dtype=wp.vec3, device=self.device)
+            self.joint_kappa_elastic_effective = wp.zeros(model.joint_count, dtype=wp.vec3, device=self.device)
             self.enable_yield_plasticity = rigid_enable_yield_plasticity
             self.joint_yield_bend = wp.zeros(model.joint_count, dtype=float, device=self.device)
 
@@ -1225,7 +1228,7 @@ class SolverVBD(SolverBase):
             For advanced usage, you can also set ``model.vbd.yield_bend[joint_index]`` directly
             after calling :meth:`finalize` on the ModelBuilder.
         """
-        if not hasattr(self, "joint_yield_bend"):
+        if not self.enable_yield_plasticity or not hasattr(self, "joint_yield_bend"):
             raise RuntimeError(
                 "Yield plasticity is not enabled. Initialize SolverVBD with "
                 "rigid_enable_yield_plasticity=True and ensure the model has joints."
@@ -1283,7 +1286,7 @@ class SolverVBD(SolverBase):
             Create a 90-degree bend around Z-axis at joint 10:
                 >>> solver.set_joint_plastic_curvature(10, (0.0, 0.0, np.pi/2))
         """
-        if not hasattr(self, "joint_kappa_plastic_prev"):
+        if not self.enable_yield_plasticity or not hasattr(self, "joint_kappa_plastic_prev"):
             raise RuntimeError(
                 "Plasticity is not enabled. Initialize SolverVBD with "
                 "rigid_enable_yield_plasticity=True and ensure the model has joints."
@@ -1971,6 +1974,7 @@ class SolverVBD(SolverBase):
                     self.joint_penalty_k_max,
                     self.body_q_prev,  # Use previous body transforms (start of step) for linearization
                     self.body_q_joint_rest,  # rest body transforms
+                    self.joint_kappa_plastic_prev,
                     self.joint_sigma_prev,
                     self.joint_kappa_prev,
                     self.joint_dkappa_prev,
@@ -2399,6 +2403,7 @@ class SolverVBD(SolverBase):
                     self.joint_constraint_start,
                     self.joint_penalty_k,
                     self.joint_penalty_kd,
+                    self.joint_kappa_plastic_prev,
                     self.joint_sigma_start,
                     self.joint_C_fric,
                     # Drive parameters (DOF-indexed)
@@ -2500,6 +2505,7 @@ class SolverVBD(SolverBase):
                     model.joint_qd_start,
                     self.joint_constraint_start,
                     self.joint_penalty_k_max,
+                    self.joint_kappa_plastic_prev,
                     state_out.body_q,
                     self.body_q_joint_rest,
                     self.avbd_beta,
@@ -2719,7 +2725,7 @@ class SolverVBD(SolverBase):
 
         # Update Dahl hysteresis state after solver convergence (for next timestep's memory).
         # This is needed for cable plasticity even in external rigid solver mode.
-        if self.enable_dahl_friction and model.joint_count > 0:
+        if (self.enable_dahl_friction or self.enable_yield_plasticity) and model.joint_count > 0:
             wp.launch(
                 kernel=update_cable_dahl_state,
                 inputs=[
@@ -2733,6 +2739,9 @@ class SolverVBD(SolverBase):
                     self.joint_penalty_k_max,
                     state_out.body_q,
                     self.body_q_joint_rest,
+                    self.joint_kappa_plastic_prev,  # input/output
+                    self.joint_yield_bend,
+                    self.joint_kappa_elastic_effective,
                     self.joint_dahl_eps_max,
                     self.joint_dahl_tau,
                     self.joint_sigma_prev,  # input/output
