@@ -212,8 +212,8 @@ class SolverBase:
     def _init_kinematic_state(self):
         """Allocate and populate effective inverse mass/inertia arrays."""
         model = self.model
-        self.body_inv_mass_effective = wp.empty_like(model.body_inv_mass)
-        self.body_inv_inertia_effective = wp.empty_like(model.body_inv_inertia)
+        self.body_inv_mass_effective = wp.empty_like(model.body_inv_mass, requires_grad=model.requires_grad)
+        self.body_inv_inertia_effective = wp.empty_like(model.body_inv_inertia, requires_grad=model.requires_grad)
         if model.body_count:
             self._refresh_kinematic_state()
 

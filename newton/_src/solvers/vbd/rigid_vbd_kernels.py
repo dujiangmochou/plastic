@@ -36,7 +36,8 @@ from newton._src.math import quat_velocity
 from newton._src.sim import JointType
 from newton._src.solvers.solver import integrate_rigid_body
 
-wp.set_module_options({"enable_backward": False})
+# Enable backward so cable/rigid AVBD state participates in differentiable simulation.
+wp.set_module_options({"enable_backward": True})
 
 # ---------------------------------
 # Constants
@@ -62,13 +63,128 @@ _USE_SMALL_ANGLE_APPROX = wp.constant(True)
 _DAHL_KAPPADOT_DEADBAND = wp.constant(1.0e-6)
 """Deadband threshold for hysteresis direction selection"""
 
+_SMOOTH_YIELD_EPS = wp.constant(1.0e-6)
+"""Smoothing width for differentiable cable yield clipping"""
+
 _NUM_CONTACT_THREADS_PER_BODY = 16
 """Threads per body for contact accumulation using strided iteration"""
+
+_DIFF_SOLVE_REG = wp.constant(1.0e-4)
+"""Extra diagonal regularization for the differentiable dense rigid solve."""
+
+_MASS_ANGULAR_UPDATE_REG = wp.constant(1.0e-4)
+"""Regularization used when differentiating angular updates through explicit inertia inversion."""
 
 
 # ---------------------------------
 # Helper classes and device functions
 # ---------------------------------
+
+
+@wp.func
+def smooth_positive_part(x: float, eps: float):
+    return 0.5 * (x + wp.sqrt(x * x + eps * eps))
+
+
+@wp.func
+def compute_cable_bending_return_mapping(
+    kappa_trial: wp.vec3,
+    yield_bend: float,
+    plastic_flow_rate: float,
+    yield_hardening: float,
+    plastic_measure_prev: float,
+):
+    return compute_cable_bending_return_mapping_anisotropic(
+        kappa_trial,
+        yield_bend,
+        0.0,
+        0.0,
+        plastic_flow_rate,
+        yield_hardening,
+        0.0,
+        0.0,
+        plastic_measure_prev,
+        0.0,
+        0.0,
+    )
+
+
+@wp.func
+def compute_cable_bending_return_mapping_anisotropic(
+    kappa_trial: wp.vec3,
+    yield_bend: float,
+    yield_bend_bend1: float,
+    yield_bend_bend2: float,
+    plastic_flow_rate: float,
+    yield_hardening: float,
+    yield_hardening_bend1: float,
+    yield_hardening_bend2: float,
+    plastic_measure_prev: float,
+    plastic_measure_bend1_prev: float,
+    plastic_measure_bend2_prev: float,
+):
+    """Return-map cable bending curvature onto an evolving elliptical yield surface.
+
+    Returns ``vec4(projected_bend_x, projected_bend_y, twist, plastic_increment_mag)``.
+    ``plastic_flow_rate`` in [0, 1] under-relaxes the plastic increment, while
+    ``yield_hardening`` expands both ellipse radii isotropically. The per-axis
+    ``yield_hardening_bend1``/``yield_hardening_bend2`` terms expand only their
+    corresponding bend axis as directional plastic bending accumulates.
+    When ``yield_bend_bend1`` or ``yield_bend_bend2`` is non-positive, that axis falls
+    back to the isotropic ``yield_bend`` threshold.
+    """
+    base_yield_bend1 = yield_bend_bend1 if yield_bend_bend1 > 0.0 else yield_bend
+    base_yield_bend2 = yield_bend_bend2 if yield_bend_bend2 > 0.0 else yield_bend
+    flow = wp.clamp(plastic_flow_rate, 0.0, 1.0)
+    hardening_iso = wp.max(yield_hardening, 0.0)
+    hardening_bend1 = wp.max(yield_hardening_bend1, 0.0)
+    hardening_bend2 = wp.max(yield_hardening_bend2, 0.0)
+    if base_yield_bend1 <= 0.0 or base_yield_bend2 <= 0.0 or flow <= 0.0:
+        return wp.vec4(kappa_trial[0], kappa_trial[1], kappa_trial[2], 0.0)
+
+    bend_x = kappa_trial[0]
+    bend_y = kappa_trial[1]
+    bend_sq = bend_x * bend_x + bend_y * bend_y
+    bend_norm = wp.sqrt(bend_sq)
+    bend_norm_safe = wp.sqrt(bend_sq + _SMOOTH_YIELD_EPS * _SMOOTH_YIELD_EPS)
+    plastic_measure_iso = wp.max(plastic_measure_prev, 0.0)
+    plastic_measure_bend1 = wp.max(plastic_measure_bend1_prev, 0.0)
+    plastic_measure_bend2 = wp.max(plastic_measure_bend2_prev, 0.0)
+    yield_bend1_prev = wp.max(
+        base_yield_bend1 + hardening_iso * plastic_measure_iso + hardening_bend1 * plastic_measure_bend1,
+        0.0,
+    )
+    yield_bend2_prev = wp.max(
+        base_yield_bend2 + hardening_iso * plastic_measure_iso + hardening_bend2 * plastic_measure_bend2,
+        0.0,
+    )
+    ellipse_norm = wp.sqrt(
+        bend_x * bend_x / (yield_bend1_prev * yield_bend1_prev + _SMOOTH_YIELD_EPS * _SMOOTH_YIELD_EPS)
+        + bend_y * bend_y / (yield_bend2_prev * yield_bend2_prev + _SMOOTH_YIELD_EPS * _SMOOTH_YIELD_EPS)
+    )
+    yield_radius_prev = bend_norm / wp.max(ellipse_norm, 1.0e-12)
+    dir_weight_bend1 = wp.abs(bend_x) / bend_norm_safe
+    dir_weight_bend2 = wp.abs(bend_y) / bend_norm_safe
+    effective_hardening = hardening_iso + hardening_bend1 * dir_weight_bend1 + hardening_bend2 * dir_weight_bend2
+    delta_full = smooth_positive_part(bend_norm - yield_radius_prev, _SMOOTH_YIELD_EPS) / (1.0 + effective_hardening)
+    delta = flow * delta_full
+    projected_norm = bend_norm - delta
+    scale = projected_norm / bend_norm_safe
+    return wp.vec4(scale * bend_x, scale * bend_y, kappa_trial[2], delta)
+
+
+@wp.func
+def project_cable_bending_elastic_kappa(kappa_trial: wp.vec3, yield_bend: float):
+    """Return-map cable bending curvature onto an isotropic yield surface.
+
+    This adapts the paper's trial-state + return-mapping idea to the rope model:
+    we treat the two bending components as an isotropic 2D "stress-like" vector,
+    keep its direction, and project only its magnitude back to the yield radius.
+
+    Twist remains elastic-only in the current rope model.
+    """
+    result = compute_cable_bending_return_mapping(kappa_trial, yield_bend, 1.0, 0.0, 0.0)
+    return wp.vec3(result[0], result[1], result[2])
 
 
 class vec6(wp.types.vector(length=6, dtype=wp.float32)):
@@ -1888,6 +2004,59 @@ def forward_step_rigid_bodies(
     body_inertia_q[tid] = q_new
 
 
+@wp.kernel(module="unique", enable_backward=True)
+def forward_step_rigid_bodies_differentiable(
+    dt: float,
+    gravity: wp.array(dtype=wp.vec3),
+    body_world: wp.array(dtype=wp.int32),
+    body_f: wp.array(dtype=wp.spatial_vector),
+    body_com: wp.array(dtype=wp.vec3),
+    body_inertia: wp.array(dtype=wp.mat33),
+    body_inv_mass: wp.array(dtype=float),
+    body_inv_inertia: wp.array(dtype=wp.mat33),
+    body_q_in: wp.array(dtype=wp.transform),
+    body_qd_in: wp.array(dtype=wp.spatial_vector),
+    body_inertia_q: wp.array(dtype=wp.transform),
+    body_q_prev: wp.array(dtype=wp.transform),
+    body_q_work: wp.array(dtype=wp.transform),
+):
+    """Backward-enabled variant of ``forward_step_rigid_bodies`` for parameter identification."""
+    tid = wp.tid()
+
+    q_current = body_q_in[tid]
+    inv_m = body_inv_mass[tid]
+    if inv_m == 0.0:
+        body_inertia_q[tid] = q_current
+        body_q_work[tid] = q_current
+        return
+
+    body_q_prev[tid] = q_current
+
+    qd_current = body_qd_in[tid]
+    f_current = body_f[tid]
+    com_local = body_com[tid]
+    I_local = body_inertia[tid]
+    inv_I = body_inv_inertia[tid]
+    world_idx = body_world[tid]
+    world_g = gravity[wp.max(world_idx, 0)]
+
+    q_new, qd_new = integrate_rigid_body(
+        q_current,
+        qd_current,
+        f_current,
+        com_local,
+        I_local,
+        inv_m,
+        inv_I,
+        world_g,
+        0.0,
+        dt,
+    )
+
+    body_q_work[tid] = q_new
+    body_inertia_q[tid] = q_new
+
+
 @wp.kernel
 def build_body_body_contact_lists(
     rigid_contact_count: wp.array(dtype=int),
@@ -2908,6 +3077,141 @@ def solve_rigid_body(
 
     # Update pose from increments
     # Convert angular increment to quaternion
+    ang_mag = wp.length(w_world)
+    if ang_mag > _SMALL_ANGLE_EPS:
+        dq_world = wp.quat_from_axis_angle(w_world / ang_mag, ang_mag)
+    else:
+        half_w = w_world * 0.5
+        dq_world = wp.quat(half_w[0], half_w[1], half_w[2], 1.0)
+        dq_world = wp.normalize(dq_world)
+
+    # Apply rotation
+    rot_new = wp.mul(dq_world, rot_current)
+    rot_new = wp.normalize(rot_new)
+
+    # Update position
+    com_new = com_current + x_inc
+    pos_new = com_new - wp.quat_rotate(rot_new, body_com_local)
+
+    body_q_new[body_index] = wp.transform(pos_new, rot_new)
+
+
+@wp.kernel(module="unique", enable_backward=True)
+def solve_rigid_body_differentiable(
+    dt: float,
+    body_ids_in_color: wp.array(dtype=wp.int32),
+    body_q: wp.array(dtype=wp.transform),
+    body_q_prev: wp.array(dtype=wp.transform),
+    body_q_rest: wp.array(dtype=wp.transform),
+    body_mass: wp.array(dtype=float),
+    body_inv_mass: wp.array(dtype=float),
+    body_inertia: wp.array(dtype=wp.mat33),
+    body_inv_inertia: wp.array(dtype=wp.mat33),
+    body_inertia_q: wp.array(dtype=wp.transform),
+    body_com: wp.array(dtype=wp.vec3),
+    adjacency: RigidForceElementAdjacencyInfo,
+    joint_type: wp.array(dtype=int),
+    joint_enabled: wp.array(dtype=bool),
+    joint_parent: wp.array(dtype=int),
+    joint_child: wp.array(dtype=int),
+    joint_X_p: wp.array(dtype=wp.transform),
+    joint_X_c: wp.array(dtype=wp.transform),
+    joint_axis: wp.array(dtype=wp.vec3),
+    joint_qd_start: wp.array(dtype=int),
+    joint_constraint_start: wp.array(dtype=int),
+    joint_penalty_k: wp.array(dtype=float),
+    joint_penalty_kd: wp.array(dtype=float),
+    joint_kappa_plastic: wp.array(dtype=wp.vec3),
+    joint_sigma_start: wp.array(dtype=wp.vec3),
+    joint_C_fric: wp.array(dtype=wp.vec3),
+    joint_target_ke: wp.array(dtype=float),
+    joint_target_kd: wp.array(dtype=float),
+    joint_target_pos: wp.array(dtype=float),
+    joint_target_vel: wp.array(dtype=float),
+    joint_limit_lower: wp.array(dtype=float),
+    joint_limit_upper: wp.array(dtype=float),
+    joint_limit_ke: wp.array(dtype=float),
+    joint_limit_kd: wp.array(dtype=float),
+    joint_dof_dim: wp.array(dtype=int, ndim=2),
+    joint_rest_angle: wp.array(dtype=float),
+    external_forces: wp.array(dtype=wp.vec3),
+    external_torques: wp.array(dtype=wp.vec3),
+    external_hessian_ll: wp.array(dtype=wp.mat33),
+    external_hessian_al: wp.array(dtype=wp.mat33),
+    external_hessian_aa: wp.array(dtype=wp.mat33),
+    body_q_new: wp.array(dtype=wp.transform),
+):
+    """Backward-friendly explicit rigid correction step for parameter-identification mode."""
+    tid = wp.tid()
+    body_index = body_ids_in_color[tid]
+
+    q_current = body_q[body_index]
+    if body_inv_mass[body_index] == 0.0:
+        body_q_new[body_index] = q_current
+        return
+
+    body_com_local = body_com[body_index]
+    I_body = body_inertia[body_index]
+
+    pos_current = wp.transform_get_translation(q_current)
+    rot_current = wp.transform_get_rotation(q_current)
+    com_current = pos_current + wp.quat_rotate(rot_current, body_com_local)
+
+    ext_torque = external_torques[body_index]
+    ext_force = external_forces[body_index]
+    f_torque = ext_torque
+    f_force = ext_force
+
+    num_adj_joints = get_body_num_adjacent_joints(adjacency, body_index)
+    for joint_counter in range(num_adj_joints):
+        joint_idx = get_body_adjacent_joint_id(adjacency, body_index, joint_counter)
+        joint_force, joint_torque, _, _, _ = evaluate_joint_force_hessian(
+            body_index,
+            joint_idx,
+            body_q,
+            body_q_prev,
+            body_q_rest,
+            body_com,
+            joint_type,
+            joint_enabled,
+            joint_parent,
+            joint_child,
+            joint_X_p,
+            joint_X_c,
+            joint_axis,
+            joint_qd_start,
+            joint_constraint_start,
+            joint_penalty_k,
+            joint_penalty_kd,
+            joint_kappa_plastic,
+            joint_sigma_start,
+            joint_C_fric,
+            joint_target_ke,
+            joint_target_kd,
+            joint_target_pos,
+            joint_target_vel,
+            joint_limit_lower,
+            joint_limit_upper,
+            joint_limit_ke,
+            joint_limit_kd,
+            joint_dof_dim,
+            joint_rest_angle,
+            dt,
+        )
+        f_force = f_force + joint_force
+        f_torque = f_torque + joint_torque
+
+    x_inc = body_inv_mass[body_index] * f_force * (dt * dt)
+
+    R_cur = wp.quat_to_matrix(rot_current)
+    I_world = R_cur * I_body * wp.transpose(R_cur)
+    rot_reg = _MASS_ANGULAR_UPDATE_REG * (wp.trace(I_world) / 3.0 + 1.0)
+    I_world_reg = I_world
+    I_world_reg[0, 0] = I_world_reg[0, 0] + rot_reg
+    I_world_reg[1, 1] = I_world_reg[1, 1] + rot_reg
+    I_world_reg[2, 2] = I_world_reg[2, 2] + rot_reg
+    w_world = wp.inverse(I_world_reg) * (f_torque * (dt * dt))
+
     if _USE_SMALL_ANGLE_APPROX:
         half_w = w_world * 0.5
         dq_world = wp.quat(half_w[0], half_w[1], half_w[2], 1.0)
@@ -2921,14 +3225,412 @@ def solve_rigid_body(
             dq_world = wp.quat(half_w[0], half_w[1], half_w[2], 1.0)
             dq_world = wp.normalize(dq_world)
 
-    # Apply rotation
-    rot_new = wp.mul(dq_world, rot_current)
-    rot_new = wp.normalize(rot_new)
-
-    # Update position
+    rot_new = wp.normalize(wp.mul(dq_world, rot_current))
     com_new = com_current + x_inc
     pos_new = com_new - wp.quat_rotate(rot_new, body_com_local)
+    body_q_new[body_index] = wp.transform(pos_new, rot_new)
 
+
+@wp.kernel(module="unique", enable_backward=True)
+def solve_rigid_body_differentiable_dense_color(
+    dt: float,
+    current_color: int,
+    body_colors: wp.array(dtype=wp.int32),
+    body_q: wp.array(dtype=wp.transform),
+    body_q_prev: wp.array(dtype=wp.transform),
+    body_q_rest: wp.array(dtype=wp.transform),
+    body_mass: wp.array(dtype=float),
+    body_inv_mass: wp.array(dtype=float),
+    body_inertia: wp.array(dtype=wp.mat33),
+    body_inv_inertia: wp.array(dtype=wp.mat33),
+    body_inertia_q: wp.array(dtype=wp.transform),
+    body_com: wp.array(dtype=wp.vec3),
+    adjacency: RigidForceElementAdjacencyInfo,
+    joint_type: wp.array(dtype=int),
+    joint_enabled: wp.array(dtype=bool),
+    joint_parent: wp.array(dtype=int),
+    joint_child: wp.array(dtype=int),
+    joint_X_p: wp.array(dtype=wp.transform),
+    joint_X_c: wp.array(dtype=wp.transform),
+    joint_axis: wp.array(dtype=wp.vec3),
+    joint_qd_start: wp.array(dtype=int),
+    joint_constraint_start: wp.array(dtype=int),
+    joint_penalty_k: wp.array(dtype=float),
+    joint_penalty_kd: wp.array(dtype=float),
+    joint_kappa_plastic: wp.array(dtype=wp.vec3),
+    joint_sigma_start: wp.array(dtype=wp.vec3),
+    joint_C_fric: wp.array(dtype=wp.vec3),
+    joint_target_ke: wp.array(dtype=float),
+    joint_target_kd: wp.array(dtype=float),
+    joint_target_pos: wp.array(dtype=float),
+    joint_target_vel: wp.array(dtype=float),
+    joint_limit_lower: wp.array(dtype=float),
+    joint_limit_upper: wp.array(dtype=float),
+    joint_limit_ke: wp.array(dtype=float),
+    joint_limit_kd: wp.array(dtype=float),
+    joint_dof_dim: wp.array(dtype=int, ndim=2),
+    joint_rest_angle: wp.array(dtype=float),
+    external_forces: wp.array(dtype=wp.vec3),
+    external_torques: wp.array(dtype=wp.vec3),
+    external_hessian_ll: wp.array(dtype=wp.mat33),
+    external_hessian_al: wp.array(dtype=wp.mat33),
+    external_hessian_aa: wp.array(dtype=wp.mat33),
+    body_q_new: wp.array(dtype=wp.transform),
+):
+    """Dense-color differentiable rigid solve for runtime-parameter identification.
+
+    This avoids gather/scatter indexing through `body_ids_in_color` while preserving
+    the same per-color semantics as the regular solver.
+    """
+    body_index = wp.tid()
+    q_current = body_q[body_index]
+
+    if body_colors[body_index] != current_color or body_inv_mass[body_index] == 0.0:
+        body_q_new[body_index] = q_current
+        return
+
+    body_com_local = body_com[body_index]
+    I_body = body_inertia[body_index]
+
+    pos_current = wp.transform_get_translation(q_current)
+    rot_current = wp.transform_get_rotation(q_current)
+    com_current = pos_current + wp.quat_rotate(rot_current, body_com_local)
+
+    ext_torque = external_torques[body_index]
+    ext_force = external_forces[body_index]
+    f_torque = ext_torque
+    f_force = ext_force
+
+    num_adj_joints = get_body_num_adjacent_joints(adjacency, body_index)
+    for joint_counter in range(num_adj_joints):
+        joint_idx = get_body_adjacent_joint_id(adjacency, body_index, joint_counter)
+        joint_force, joint_torque, _, _, _ = evaluate_joint_force_hessian(
+            body_index,
+            joint_idx,
+            body_q,
+            body_q_prev,
+            body_q_rest,
+            body_com,
+            joint_type,
+            joint_enabled,
+            joint_parent,
+            joint_child,
+            joint_X_p,
+            joint_X_c,
+            joint_axis,
+            joint_qd_start,
+            joint_constraint_start,
+            joint_penalty_k,
+            joint_penalty_kd,
+            joint_kappa_plastic,
+            joint_sigma_start,
+            joint_C_fric,
+            joint_target_ke,
+            joint_target_kd,
+            joint_target_pos,
+            joint_target_vel,
+            joint_limit_lower,
+            joint_limit_upper,
+            joint_limit_ke,
+            joint_limit_kd,
+            joint_dof_dim,
+            joint_rest_angle,
+            dt,
+        )
+        f_force = f_force + joint_force
+        f_torque = f_torque + joint_torque
+
+    x_inc = body_inv_mass[body_index] * f_force * (dt * dt)
+
+    R_cur = wp.quat_to_matrix(rot_current)
+    I_world = R_cur * I_body * wp.transpose(R_cur)
+    rot_reg = _MASS_ANGULAR_UPDATE_REG * (wp.trace(I_world) / 3.0 + 1.0)
+    I_world_reg = I_world
+    I_world_reg[0, 0] = I_world_reg[0, 0] + rot_reg
+    I_world_reg[1, 1] = I_world_reg[1, 1] + rot_reg
+    I_world_reg[2, 2] = I_world_reg[2, 2] + rot_reg
+    w_world = wp.inverse(I_world_reg) * (f_torque * (dt * dt))
+
+    if _USE_SMALL_ANGLE_APPROX:
+        half_w = w_world * 0.5
+        dq_world = wp.quat(half_w[0], half_w[1], half_w[2], 1.0)
+        dq_world = wp.normalize(dq_world)
+    else:
+        ang_mag = wp.length(w_world)
+        if ang_mag > _SMALL_ANGLE_EPS:
+            dq_world = wp.quat_from_axis_angle(w_world / ang_mag, ang_mag)
+        else:
+            half_w = w_world * 0.5
+            dq_world = wp.quat(half_w[0], half_w[1], half_w[2], 1.0)
+            dq_world = wp.normalize(dq_world)
+
+    rot_new = wp.normalize(wp.mul(dq_world, rot_current))
+    com_new = com_current + x_inc
+    pos_new = com_new - wp.quat_rotate(rot_new, body_com_local)
+    body_q_new[body_index] = wp.transform(pos_new, rot_new)
+
+
+@wp.kernel(module="unique", enable_backward=True)
+def compute_rigid_body_differentiable_updates_dense_color(
+    dt: float,
+    current_color: int,
+    body_colors: wp.array(dtype=wp.int32),
+    body_q: wp.array(dtype=wp.transform),
+    body_q_prev: wp.array(dtype=wp.transform),
+    body_q_rest: wp.array(dtype=wp.transform),
+    body_inv_mass: wp.array(dtype=float),
+    body_inv_inertia: wp.array(dtype=wp.mat33),
+    body_com: wp.array(dtype=wp.vec3),
+    adjacency: RigidForceElementAdjacencyInfo,
+    joint_type: wp.array(dtype=int),
+    joint_enabled: wp.array(dtype=bool),
+    joint_parent: wp.array(dtype=int),
+    joint_child: wp.array(dtype=int),
+    joint_X_p: wp.array(dtype=wp.transform),
+    joint_X_c: wp.array(dtype=wp.transform),
+    joint_axis: wp.array(dtype=wp.vec3),
+    joint_qd_start: wp.array(dtype=int),
+    joint_constraint_start: wp.array(dtype=int),
+    joint_penalty_k: wp.array(dtype=float),
+    joint_penalty_kd: wp.array(dtype=float),
+    joint_kappa_plastic: wp.array(dtype=wp.vec3),
+    joint_sigma_start: wp.array(dtype=wp.vec3),
+    joint_C_fric: wp.array(dtype=wp.vec3),
+    joint_target_ke: wp.array(dtype=float),
+    joint_target_kd: wp.array(dtype=float),
+    joint_target_pos: wp.array(dtype=float),
+    joint_target_vel: wp.array(dtype=float),
+    joint_limit_lower: wp.array(dtype=float),
+    joint_limit_upper: wp.array(dtype=float),
+    joint_limit_ke: wp.array(dtype=float),
+    joint_limit_kd: wp.array(dtype=float),
+    joint_dof_dim: wp.array(dtype=int, ndim=2),
+    joint_rest_angle: wp.array(dtype=float),
+    external_forces: wp.array(dtype=wp.vec3),
+    external_torques: wp.array(dtype=wp.vec3),
+    linear_delta_out: wp.array(dtype=wp.vec3),
+    angular_delta_out: wp.array(dtype=wp.vec3),
+):
+    """Compute differentiable rigid-body translation and angular increments for one color."""
+    body_index = wp.tid()
+    linear_delta_out[body_index] = wp.vec3(0.0, 0.0, 0.0)
+    angular_delta_out[body_index] = wp.vec3(0.0, 0.0, 0.0)
+
+    if body_colors[body_index] != current_color or body_inv_mass[body_index] == 0.0:
+        return
+
+    q_current = body_q[body_index]
+    rot_current = wp.transform_get_rotation(q_current)
+
+    ext_torque = external_torques[body_index]
+    ext_force = external_forces[body_index]
+    f_torque = ext_torque
+    f_force = ext_force
+
+    num_adj_joints = get_body_num_adjacent_joints(adjacency, body_index)
+    for joint_counter in range(num_adj_joints):
+        joint_idx = get_body_adjacent_joint_id(adjacency, body_index, joint_counter)
+        joint_force, joint_torque, _, _, _ = evaluate_joint_force_hessian(
+            body_index,
+            joint_idx,
+            body_q,
+            body_q_prev,
+            body_q_rest,
+            body_com,
+            joint_type,
+            joint_enabled,
+            joint_parent,
+            joint_child,
+            joint_X_p,
+            joint_X_c,
+            joint_axis,
+            joint_qd_start,
+            joint_constraint_start,
+            joint_penalty_k,
+            joint_penalty_kd,
+            joint_kappa_plastic,
+            joint_sigma_start,
+            joint_C_fric,
+            joint_target_ke,
+            joint_target_kd,
+            joint_target_pos,
+            joint_target_vel,
+            joint_limit_lower,
+            joint_limit_upper,
+            joint_limit_ke,
+            joint_limit_kd,
+            joint_dof_dim,
+            joint_rest_angle,
+            dt,
+        )
+        f_force = f_force + joint_force
+        f_torque = f_torque + joint_torque
+
+    linear_delta_out[body_index] = body_inv_mass[body_index] * f_force * (dt * dt)
+
+    inv_I_body = body_inv_inertia[body_index]
+    R_cur = wp.quat_to_matrix(rot_current)
+    inv_I_world = R_cur * inv_I_body * wp.transpose(R_cur)
+    angular_delta_out[body_index] = inv_I_world * (f_torque * (dt * dt))
+
+
+@wp.kernel(module="unique", enable_backward=True)
+def compute_rigid_body_differentiable_wrenches_dense_color(
+    dt: float,
+    current_color: int,
+    body_colors: wp.array(dtype=wp.int32),
+    body_q: wp.array(dtype=wp.transform),
+    body_q_prev: wp.array(dtype=wp.transform),
+    body_q_rest: wp.array(dtype=wp.transform),
+    body_inv_mass: wp.array(dtype=float),
+    body_com: wp.array(dtype=wp.vec3),
+    adjacency: RigidForceElementAdjacencyInfo,
+    joint_type: wp.array(dtype=int),
+    joint_enabled: wp.array(dtype=bool),
+    joint_parent: wp.array(dtype=int),
+    joint_child: wp.array(dtype=int),
+    joint_X_p: wp.array(dtype=wp.transform),
+    joint_X_c: wp.array(dtype=wp.transform),
+    joint_axis: wp.array(dtype=wp.vec3),
+    joint_qd_start: wp.array(dtype=int),
+    joint_constraint_start: wp.array(dtype=int),
+    joint_penalty_k: wp.array(dtype=float),
+    joint_penalty_kd: wp.array(dtype=float),
+    joint_kappa_plastic: wp.array(dtype=wp.vec3),
+    joint_sigma_start: wp.array(dtype=wp.vec3),
+    joint_C_fric: wp.array(dtype=wp.vec3),
+    joint_target_ke: wp.array(dtype=float),
+    joint_target_kd: wp.array(dtype=float),
+    joint_target_pos: wp.array(dtype=float),
+    joint_target_vel: wp.array(dtype=float),
+    joint_limit_lower: wp.array(dtype=float),
+    joint_limit_upper: wp.array(dtype=float),
+    joint_limit_ke: wp.array(dtype=float),
+    joint_limit_kd: wp.array(dtype=float),
+    joint_dof_dim: wp.array(dtype=int, ndim=2),
+    joint_rest_angle: wp.array(dtype=float),
+    external_forces: wp.array(dtype=wp.vec3),
+    external_torques: wp.array(dtype=wp.vec3),
+    body_force_out: wp.array(dtype=wp.vec3),
+    body_torque_out: wp.array(dtype=wp.vec3),
+):
+    """Accumulate differentiable rigid-body force/torque totals for one color."""
+    body_index = wp.tid()
+    body_force_out[body_index] = wp.vec3(0.0, 0.0, 0.0)
+    body_torque_out[body_index] = wp.vec3(0.0, 0.0, 0.0)
+
+    if body_colors[body_index] != current_color or body_inv_mass[body_index] == 0.0:
+        return
+
+    f_force = external_forces[body_index]
+    f_torque = external_torques[body_index]
+
+    num_adj_joints = get_body_num_adjacent_joints(adjacency, body_index)
+    for joint_counter in range(num_adj_joints):
+        joint_idx = get_body_adjacent_joint_id(adjacency, body_index, joint_counter)
+        joint_force, joint_torque, _, _, _ = evaluate_joint_force_hessian(
+            body_index,
+            joint_idx,
+            body_q,
+            body_q_prev,
+            body_q_rest,
+            body_com,
+            joint_type,
+            joint_enabled,
+            joint_parent,
+            joint_child,
+            joint_X_p,
+            joint_X_c,
+            joint_axis,
+            joint_qd_start,
+            joint_constraint_start,
+            joint_penalty_k,
+            joint_penalty_kd,
+            joint_kappa_plastic,
+            joint_sigma_start,
+            joint_C_fric,
+            joint_target_ke,
+            joint_target_kd,
+            joint_target_pos,
+            joint_target_vel,
+            joint_limit_lower,
+            joint_limit_upper,
+            joint_limit_ke,
+            joint_limit_kd,
+            joint_dof_dim,
+            joint_rest_angle,
+            dt,
+        )
+        f_force = f_force + joint_force
+        f_torque = f_torque + joint_torque
+
+    body_force_out[body_index] = f_force
+    body_torque_out[body_index] = f_torque
+
+
+@wp.kernel(module="unique", enable_backward=True)
+def compute_rigid_body_differentiable_increments(
+    dt: float,
+    body_q: wp.array(dtype=wp.transform),
+    body_inv_mass: wp.array(dtype=float),
+    body_inv_inertia: wp.array(dtype=wp.mat33),
+    body_force: wp.array(dtype=wp.vec3),
+    body_torque: wp.array(dtype=wp.vec3),
+    linear_delta_out: wp.array(dtype=wp.vec3),
+    angular_delta_out: wp.array(dtype=wp.vec3),
+):
+    """Map total rigid-body wrenches to translation and angular increments."""
+    body_index = wp.tid()
+    linear_delta_out[body_index] = wp.vec3(0.0, 0.0, 0.0)
+    angular_delta_out[body_index] = wp.vec3(0.0, 0.0, 0.0)
+
+    if body_inv_mass[body_index] == 0.0:
+        return
+
+    linear_delta_out[body_index] = body_inv_mass[body_index] * body_force[body_index] * (dt * dt)
+
+    rot_current = wp.transform_get_rotation(body_q[body_index])
+    inv_I_body = body_inv_inertia[body_index]
+    R_cur = wp.quat_to_matrix(rot_current)
+    inv_I_world = R_cur * inv_I_body * wp.transpose(R_cur)
+    angular_delta_out[body_index] = inv_I_world * (body_torque[body_index] * (dt * dt))
+
+
+@wp.kernel(module="unique", enable_backward=True)
+def apply_rigid_body_differentiable_updates(
+    body_q: wp.array(dtype=wp.transform),
+    body_com: wp.array(dtype=wp.vec3),
+    linear_delta: wp.array(dtype=wp.vec3),
+    angular_delta: wp.array(dtype=wp.vec3),
+    body_q_new: wp.array(dtype=wp.transform),
+):
+    """Apply precomputed differentiable rigid-body updates to poses."""
+    body_index = wp.tid()
+    q_current = body_q[body_index]
+    body_com_local = body_com[body_index]
+
+    pos_current = wp.transform_get_translation(q_current)
+    rot_current = wp.transform_get_rotation(q_current)
+    com_current = pos_current + wp.quat_rotate(rot_current, body_com_local)
+    x_inc = linear_delta[body_index]
+    w_world = angular_delta[body_index]
+
+    if _USE_SMALL_ANGLE_APPROX:
+        half_w = w_world * 0.5
+        dq_world = wp.quat(half_w[0], half_w[1], half_w[2], 1.0)
+        dq_world = wp.normalize(dq_world)
+    else:
+        ang_mag = wp.length(w_world)
+        if ang_mag > _SMALL_ANGLE_EPS:
+            dq_world = wp.quat_from_axis_angle(w_world / ang_mag, ang_mag)
+        else:
+            half_w = w_world * 0.5
+            dq_world = wp.quat(half_w[0], half_w[1], half_w[2], 1.0)
+            dq_world = wp.normalize(dq_world)
+
+    rot_new = wp.normalize(wp.mul(dq_world, rot_current))
+    com_new = com_current + x_inc
+    pos_new = com_new - wp.quat_rotate(rot_new, body_com_local)
     body_q_new[body_index] = wp.transform(pos_new, rot_new)
 
 
@@ -2952,6 +3654,38 @@ def copy_rigid_body_transforms_back(
     tid = wp.tid()
     body_index = body_ids_in_color[tid]
     body_q_out[body_index] = body_q_in[body_index]
+
+
+@wp.kernel(module="unique", enable_backward=True)
+def copy_rigid_body_transforms_back_differentiable(
+    body_ids_in_color: wp.array(dtype=wp.int32),
+    body_q_in: wp.array(dtype=wp.transform),
+    body_q_out: wp.array(dtype=wp.transform),
+):
+    tid = wp.tid()
+    body_index = body_ids_in_color[tid]
+    body_q_out[body_index] = body_q_in[body_index]
+
+
+@wp.kernel(module="unique", enable_backward=True)
+def copy_rigid_body_transforms_dense_differentiable(
+    body_q_in: wp.array(dtype=wp.transform),
+    body_q_out: wp.array(dtype=wp.transform),
+):
+    tid = wp.tid()
+    body_q_out[tid] = body_q_in[tid]
+
+
+@wp.kernel(module="unique", enable_backward=True)
+def combine_rigid_body_transforms_dense_differentiable(
+    body_q_pos_src: wp.array(dtype=wp.transform),
+    body_q_rot_src: wp.array(dtype=wp.transform),
+    body_q_out: wp.array(dtype=wp.transform),
+):
+    tid = wp.tid()
+    p = wp.transform_get_translation(body_q_pos_src[tid])
+    q = wp.transform_get_rotation(body_q_rot_src[tid])
+    body_q_out[tid] = wp.transform(p, q)
 
 
 @wp.kernel
@@ -3811,74 +4545,62 @@ def update_body_velocity(
 
 
 @wp.kernel
-def update_cable_dahl_state(
-    # Joint geometry
+def update_cable_yield_state(
     joint_type: wp.array(dtype=int),
-    joint_enabled: wp.array(dtype=bool),
     joint_parent: wp.array(dtype=int),
     joint_child: wp.array(dtype=int),
     joint_X_p: wp.array(dtype=wp.transform),
     joint_X_c: wp.array(dtype=wp.transform),
-    joint_constraint_start: wp.array(dtype=int),
-    joint_penalty_k_max: wp.array(dtype=float),
-    # Body states (final, after solver convergence)
     body_q: wp.array(dtype=wp.transform),
     body_q_rest: wp.array(dtype=wp.transform),
-    # Plasticity state (per-joint)
-    joint_kappa_plastic: wp.array(dtype=wp.vec3),  # input/output
+    joint_kappa_plastic_prev: wp.array(dtype=wp.vec3),
     joint_yield_bend: wp.array(dtype=float),
+    joint_yield_bend_bend1: wp.array(dtype=float),
+    joint_yield_bend_bend2: wp.array(dtype=float),
+    joint_plastic_flow_rate: wp.array(dtype=float),
+    joint_yield_bend_hardening: wp.array(dtype=float),
+    joint_yield_bend_hardening_bend1: wp.array(dtype=float),
+    joint_yield_bend_hardening_bend2: wp.array(dtype=float),
+    joint_bending_plastic_measure_prev: wp.array(dtype=float),
+    joint_bending_plastic_measure_bend1_prev: wp.array(dtype=float),
+    joint_bending_plastic_measure_bend2_prev: wp.array(dtype=float),
+    joint_kappa_plastic_next: wp.array(dtype=wp.vec3),  # output
+    joint_bending_plastic_measure_next: wp.array(dtype=float),  # output
+    joint_bending_plastic_measure_bend1_next: wp.array(dtype=float),  # output
+    joint_bending_plastic_measure_bend2_next: wp.array(dtype=float),  # output
     joint_kappa_elastic_effective: wp.array(dtype=wp.vec3),  # output
-    # Dahl model parameters (PER-JOINT arrays, isotropic)
-    joint_eps_max: wp.array(dtype=float),
-    joint_tau: wp.array(dtype=float),
-    # Dahl state (inputs - from previous timestep, outputs - to next timestep) - component-wise (vec3)
-    joint_sigma_prev: wp.array(dtype=wp.vec3),  # input/output
-    joint_kappa_prev: wp.array(dtype=wp.vec3),  # input/output
-    joint_dkappa_prev: wp.array(dtype=wp.vec3),  # input/output (stores Delta kappa)
 ):
-    """
-    Post-iteration kernel: update cable plasticity and Dahl hysteresis state after convergence.
+    """Update plastic curvature via trial-state return mapping after convergence.
 
-    The update order is:
-      1. Compute geometric cable curvature from final body transforms.
-      2. Convert to elastic curvature by subtracting persistent plastic curvature.
-      3. Apply optional bend-yield update (x/y components only) to accumulate plastic curvature.
-      4. Update Dahl hysteresis memory using the elastic curvature.
-
-    Args:
-        joint_type: Joint type (only updates for cable joints)
-        joint_parent, joint_child: Parent/child body indices
-        joint_X_p, joint_X_c: Joint frames in parent/child
-        joint_constraint_start: Start index per joint in the solver constraint layout
-        joint_penalty_k_max: Per-constraint stiffness cap; for cables, bend cap stores effective per-joint bend stiffness [N*m]
-        body_q: Final body transforms (after convergence)
-        body_q_rest: Rest body transforms
-        joint_kappa_plastic: Persistent plastic curvature [rad], updated in-place.
-        joint_yield_bend: Yield threshold for bend magnitude [rad]. Non-positive means no yield update.
-        joint_kappa_elastic_effective: Output elastic curvature after plastic update [rad].
-        joint_sigma_prev: Friction stress state (read old, write new), wp.vec3 per joint
-        joint_kappa_prev: Elastic curvature state used by Dahl memory (read old, write new), wp.vec3 per joint
-        joint_dkappa_prev: Delta-kappa state (write new), wp.vec3 per joint
-        joint_eps_max: Maximum persistent strain [rad] (scalar per joint)
-        joint_tau: Memory decay length [rad] (scalar per joint)
+    The current rope model follows the paper's trial elastic state + return mapping
+    pattern, specialized to the two bending curvature components. The trial elastic
+    bend vector is projected back to the active bending yield surface while
+    preserving its direction. By default this surface is the isotropic circle
+    defined by ``yield_bend``; if per-axis bend thresholds are provided it becomes
+    an ellipse. Hardening can grow that surface through both the isotropic scalar
+    measure and the bend-axis-specific measures. The plastic curvature is then the
+    residual required to reconstruct the total curvature.
     """
     j = wp.tid()
 
-    # Only update cable joints
     if joint_type[j] != JointType.CABLE:
+        joint_kappa_plastic_next[j] = joint_kappa_plastic_prev[j]
+        joint_bending_plastic_measure_next[j] = joint_bending_plastic_measure_prev[j]
+        joint_bending_plastic_measure_bend1_next[j] = joint_bending_plastic_measure_bend1_prev[j]
+        joint_bending_plastic_measure_bend2_next[j] = joint_bending_plastic_measure_bend2_prev[j]
         joint_kappa_elastic_effective[j] = wp.vec3(0.0)
         return
 
-    # Get parent and child body indices
     parent = joint_parent[j]
     child = joint_child[j]
-
-    # World-parent joints are valid; child body must exist.
     if child < 0:
+        joint_kappa_plastic_next[j] = joint_kappa_plastic_prev[j]
+        joint_bending_plastic_measure_next[j] = joint_bending_plastic_measure_prev[j]
+        joint_bending_plastic_measure_bend1_next[j] = joint_bending_plastic_measure_bend1_prev[j]
+        joint_bending_plastic_measure_bend2_next[j] = joint_bending_plastic_measure_bend2_prev[j]
         joint_kappa_elastic_effective[j] = wp.vec3(0.0)
         return
 
-    # Compute joint frames in world space (final state)
     if parent >= 0:
         X_wp = body_q[parent] * joint_X_p[j]
         X_wp_rest = body_q_rest[parent] * joint_X_p[j]
@@ -3893,28 +4615,64 @@ def update_cable_dahl_state(
     q_wp_rest = wp.transform_get_rotation(X_wp_rest)
     q_wc_rest = wp.transform_get_rotation(X_wc_rest)
 
-    # Compute final geometric curvature vector at end of timestep.
     kappa_total_final = cable_get_kappa(q_wp, q_wc, q_wp_rest, q_wc_rest)
-    kappa_plastic_old = joint_kappa_plastic[j]
-
-    # Elastic curvature drives joint force/Hessian and Dahl memory.
+    kappa_plastic_old = joint_kappa_plastic_prev[j]
     kappa_elastic_final = kappa_total_final - kappa_plastic_old
 
-    # Optional yield update: accumulate plastic bend so effective elastic bend is clamped to +/-yield.
     yield_bend = joint_yield_bend[j]
-    kappa_plastic_new = kappa_plastic_old
-    if yield_bend > 0.0:
-        for axis in range(2):
-            kappa_i = kappa_elastic_final[axis]
-            abs_kappa_i = wp.abs(kappa_i)
-            if abs_kappa_i > yield_bend:
-                sign_i = 1.0 if kappa_i >= 0.0 else -1.0
-                delta = abs_kappa_i - yield_bend
-                kappa_plastic_new[axis] = kappa_plastic_new[axis] + sign_i * delta
-                kappa_elastic_final[axis] = sign_i * yield_bend
+    yield_bend_bend1 = joint_yield_bend_bend1[j]
+    yield_bend_bend2 = joint_yield_bend_bend2[j]
+    plastic_flow_rate = joint_plastic_flow_rate[j]
+    yield_hardening = joint_yield_bend_hardening[j]
+    yield_hardening_bend1 = joint_yield_bend_hardening_bend1[j]
+    yield_hardening_bend2 = joint_yield_bend_hardening_bend2[j]
+    plastic_measure_prev = joint_bending_plastic_measure_prev[j]
+    plastic_measure_bend1_prev = joint_bending_plastic_measure_bend1_prev[j]
+    plastic_measure_bend2_prev = joint_bending_plastic_measure_bend2_prev[j]
+    mapping = compute_cable_bending_return_mapping_anisotropic(
+        kappa_elastic_final,
+        yield_bend,
+        yield_bend_bend1,
+        yield_bend_bend2,
+        plastic_flow_rate,
+        yield_hardening,
+        yield_hardening_bend1,
+        yield_hardening_bend2,
+        plastic_measure_prev,
+        plastic_measure_bend1_prev,
+        plastic_measure_bend2_prev,
+    )
+    kappa_elastic_projected = wp.vec3(mapping[0], mapping[1], mapping[2])
+    plastic_increment_mag = mapping[3]
+    plastic_increment_bend1 = wp.abs(kappa_elastic_final[0] - kappa_elastic_projected[0])
+    plastic_increment_bend2 = wp.abs(kappa_elastic_final[1] - kappa_elastic_projected[1])
+    joint_kappa_plastic_next[j] = kappa_total_final - kappa_elastic_projected
+    joint_bending_plastic_measure_next[j] = plastic_measure_prev + plastic_increment_mag
+    joint_bending_plastic_measure_bend1_next[j] = plastic_measure_bend1_prev + plastic_increment_bend1
+    joint_bending_plastic_measure_bend2_next[j] = plastic_measure_bend2_prev + plastic_increment_bend2
+    joint_kappa_elastic_effective[j] = kappa_elastic_projected
 
-    joint_kappa_plastic[j] = kappa_plastic_new
-    joint_kappa_elastic_effective[j] = kappa_elastic_final
+
+@wp.kernel
+def update_cable_dahl_state(
+    joint_type: wp.array(dtype=int),
+    joint_enabled: wp.array(dtype=bool),
+    joint_constraint_start: wp.array(dtype=int),
+    joint_penalty_k_max: wp.array(dtype=float),
+    joint_kappa_elastic_effective: wp.array(dtype=wp.vec3),
+    joint_eps_max: wp.array(dtype=float),
+    joint_tau: wp.array(dtype=float),
+    joint_sigma_prev: wp.array(dtype=wp.vec3),  # input/output
+    joint_kappa_prev: wp.array(dtype=wp.vec3),  # input/output
+    joint_dkappa_prev: wp.array(dtype=wp.vec3),  # input/output (stores Delta kappa)
+):
+    """Post-iteration kernel: update Dahl hysteresis memory from elastic cable curvature."""
+    j = wp.tid()
+
+    if joint_type[j] != JointType.CABLE:
+        return
+
+    kappa_elastic_final = joint_kappa_elastic_effective[j]
 
     if not joint_enabled[j]:
         # Refresh Dahl state to current configuration with zero preload so that
@@ -4001,3 +4759,21 @@ def set_joint_kappa_plastic_kernel(
     i = wp.tid()
     if i == joint_index:
         joint_kappa_plastic[i] = kappa_value
+
+
+@wp.kernel
+def copy_float_array_kernel(
+    src: wp.array(dtype=float),
+    dst: wp.array(dtype=float),
+):
+    i = wp.tid()
+    dst[i] = src[i]
+
+
+@wp.kernel
+def copy_vec3_array_kernel(
+    src: wp.array(dtype=wp.vec3),
+    dst: wp.array(dtype=wp.vec3),
+):
+    i = wp.tid()
+    dst[i] = src[i]

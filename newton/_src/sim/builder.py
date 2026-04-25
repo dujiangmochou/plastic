@@ -6182,6 +6182,10 @@ class ModelBuilder:
         twist_damping: float | None = None,
         yield_bend: float | None = None,
         yield_bend_per_joint: dict[int, float] | None = None,
+        plastic_flow_rate: float | None = None,
+        plastic_flow_rate_per_joint: dict[int, float] | None = None,
+        yield_bend_hardening: float | None = None,
+        yield_bend_hardening_per_joint: dict[int, float] | None = None,
         closed: bool = False,
         label: str | None = None,
         wrap_in_articulation: bool = True,
@@ -6230,6 +6234,15 @@ class ModelBuilder:
                 Local index 0 corresponds to the first joint (between bodies 0 and 1).
                 Overrides ``yield_bend`` for specified joints. Use with :class:`newton.solvers.SolverVBD`
                 with ``rigid_enable_yield_plasticity=True``.
+            plastic_flow_rate: Plastic flow fraction in [0, 1] for cable bending plasticity. ``1.0``
+                gives a full return mapping, while smaller values produce partial regression per step.
+                Stored as ``model.vbd.plastic_flow_rate``.
+            plastic_flow_rate_per_joint: Optional per-joint overrides for ``plastic_flow_rate`` using
+                local joint indexing.
+            yield_bend_hardening: Isotropic hardening factor for the bending yield surface. Larger values
+                expand the effective yield radius as plastic bending accumulates. Stored as
+                ``model.vbd.yield_bend_hardening``.
+            yield_bend_hardening_per_joint: Optional per-joint overrides for ``yield_bend_hardening``.
             closed: If True, connects the last segment back to the first to form a closed loop. If False,
                 creates an open chain. Note: rods require at least 2 segments.
             label: Optional label prefix for bodies, shapes, and joints.
@@ -6331,6 +6344,10 @@ class ModelBuilder:
             twist_damping=twist_damping,
             yield_bend=yield_bend,
             yield_bend_per_joint=yield_bend_per_joint,
+            plastic_flow_rate=plastic_flow_rate,
+            plastic_flow_rate_per_joint=plastic_flow_rate_per_joint,
+            yield_bend_hardening=yield_bend_hardening,
+            yield_bend_hardening_per_joint=yield_bend_hardening_per_joint,
             label=label,
             wrap_in_articulation=False,
             quaternions=quaternions,
@@ -6400,6 +6417,18 @@ class ModelBuilder:
                         custom_attrs=yield_bend_attrs,
                         expected_frequency=Model.AttributeFrequency.JOINT,
                     )
+                if plastic_flow_rate is not None:
+                    self._process_custom_attributes(
+                        entity_index=[j_loop],
+                        custom_attrs={"vbd:plastic_flow_rate": [plastic_flow_rate]},
+                        expected_frequency=Model.AttributeFrequency.JOINT,
+                    )
+                if yield_bend_hardening is not None:
+                    self._process_custom_attributes(
+                        entity_index=[j_loop],
+                        custom_attrs={"vbd:yield_bend_hardening": [yield_bend_hardening]},
+                        expected_frequency=Model.AttributeFrequency.JOINT,
+                    )
 
         return link_bodies, link_joints
 
@@ -6419,6 +6448,10 @@ class ModelBuilder:
         twist_damping: float | None = None,
         yield_bend: float | None = None,
         yield_bend_per_joint: dict[int, float] | None = None,
+        plastic_flow_rate: float | None = None,
+        plastic_flow_rate_per_joint: dict[int, float] | None = None,
+        yield_bend_hardening: float | None = None,
+        yield_bend_hardening_per_joint: dict[int, float] | None = None,
         label: str | None = None,
         wrap_in_articulation: bool = True,
         quaternions: list[Quat] | None = None,
@@ -6472,6 +6505,12 @@ class ModelBuilder:
                 the per-joint ``yield_bend`` attribute (``model.vbd.yield_bend``) for all created joints.
                 Use with :class:`newton.solvers.SolverVBD` with ``rigid_enable_yield_plasticity=True``.
                 Can be overridden per-joint by modifying ``model.vbd.yield_bend`` after finalization.
+            plastic_flow_rate: Plastic flow fraction in [0, 1] for cable bending plasticity.
+                Stored as ``model.vbd.plastic_flow_rate``.
+            plastic_flow_rate_per_joint: Optional per-joint overrides for ``plastic_flow_rate``.
+            yield_bend_hardening: Isotropic hardening factor for bending yield evolution.
+                Stored as ``model.vbd.yield_bend_hardening``.
+            yield_bend_hardening_per_joint: Optional per-joint overrides for ``yield_bend_hardening``.
             label: Optional label prefix for bodies, shapes, joints, and articulations.
             wrap_in_articulation: If True, wraps the generated joint forest into one articulation
                 per connected component.
@@ -6848,6 +6887,52 @@ class ModelBuilder:
             self._process_custom_attributes(
                 entity_index=all_joints,
                 custom_attrs=yield_bend_attrs,
+                expected_frequency=Model.AttributeFrequency.JOINT,
+            )
+
+        if plastic_flow_rate is not None and all_joints:
+            self._process_custom_attributes(
+                entity_index=all_joints,
+                custom_attrs={"vbd:plastic_flow_rate": [plastic_flow_rate] * len(all_joints)},
+                expected_frequency=Model.AttributeFrequency.JOINT,
+            )
+
+        if plastic_flow_rate_per_joint is not None and all_joints:
+            flow_list = [plastic_flow_rate if plastic_flow_rate is not None else 1.0] * len(all_joints)
+            for local_idx, flow_value in plastic_flow_rate_per_joint.items():
+                if 0 <= local_idx < len(all_joints):
+                    flow_list[local_idx] = flow_value
+                else:
+                    raise ValueError(
+                        f"plastic_flow_rate_per_joint index {local_idx} out of range "
+                        f"[0, {len(all_joints) - 1}]"
+                    )
+            self._process_custom_attributes(
+                entity_index=all_joints,
+                custom_attrs={"vbd:plastic_flow_rate": flow_list},
+                expected_frequency=Model.AttributeFrequency.JOINT,
+            )
+
+        if yield_bend_hardening is not None and all_joints:
+            self._process_custom_attributes(
+                entity_index=all_joints,
+                custom_attrs={"vbd:yield_bend_hardening": [yield_bend_hardening] * len(all_joints)},
+                expected_frequency=Model.AttributeFrequency.JOINT,
+            )
+
+        if yield_bend_hardening_per_joint is not None and all_joints:
+            hardening_list = [yield_bend_hardening if yield_bend_hardening is not None else 0.0] * len(all_joints)
+            for local_idx, hardening_value in yield_bend_hardening_per_joint.items():
+                if 0 <= local_idx < len(all_joints):
+                    hardening_list[local_idx] = hardening_value
+                else:
+                    raise ValueError(
+                        f"yield_bend_hardening_per_joint index {local_idx} out of range "
+                        f"[0, {len(all_joints) - 1}]"
+                    )
+            self._process_custom_attributes(
+                entity_index=all_joints,
+                custom_attrs={"vbd:yield_bend_hardening": hardening_list},
                 expected_frequency=Model.AttributeFrequency.JOINT,
             )
 

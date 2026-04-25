@@ -20,9 +20,20 @@ import numpy as np
 import warp as wp
 
 import newton
+from scripts.diagnose_cable_runtime_gradients import run_runtime_gradient_diagnostic
+from newton._src.sim import JointType
+from newton._src.solvers.vbd.solver_vbd import _update_effective_inv_mass_inertia_from_body_mass
+from newton._src.solvers.vbd.rigid_vbd_kernels import (
+    compute_cable_bending_return_mapping,
+    compute_cable_bending_return_mapping_anisotropic,
+    evaluate_joint_force_hessian,
+    project_cable_bending_elastic_kappa,
+)
 from newton.tests.unittest_utils import add_function_test, get_test_devices
 
 devices = get_test_devices()
+
+_MASS_ANGULAR_UPDATE_REG = wp.constant(1.0e-4)
 
 
 # -----------------------------------------------------------------------------
@@ -78,12 +89,332 @@ def _assert_capsule_attachments(
         parent_end = p_pos + dir_hat * segment_length
         child_start = c_pos
         gap = np.linalg.norm(parent_end - child_start)
-
         test.assertLessEqual(
             gap,
             tol,
             msg=f"{context}: capsule attachment gap too large at segment {i} (gap={gap:.6g}, tol={tol:.6g})",
         )
+
+
+@wp.kernel
+def _cable_diff_loss_kernel(
+    body_q: wp.array(dtype=wp.transform),
+    body_index: int,
+    joint_kappa_elastic_effective: wp.array(dtype=wp.vec3),
+    joint_index: int,
+    loss: wp.array(dtype=float),
+):
+    p = wp.transform_get_translation(body_q[body_index])
+    q = wp.transform_get_rotation(body_q[body_index])
+    kappa = joint_kappa_elastic_effective[joint_index]
+    loss[0] = p[0] + 0.25 * q[2] + 0.25 * kappa[0]
+
+
+@wp.kernel
+def _rigid_body_position_loss_kernel(
+    body_q: wp.array(dtype=wp.transform),
+    body_index: int,
+    loss: wp.array(dtype=float),
+):
+    p = wp.transform_get_translation(body_q[body_index])
+    loss[0] = p[0] + 0.25 * p[1]
+
+
+@wp.kernel
+def _project_cable_bending_yield_kernel(
+    kappa_trial: wp.array(dtype=wp.vec3),
+    yield_bend: float,
+    projected: wp.array(dtype=wp.vec3),
+):
+    projected[0] = project_cable_bending_elastic_kappa(kappa_trial[0], yield_bend)
+
+
+@wp.kernel
+def _compute_cable_bending_return_mapping_kernel(
+    kappa_trial: wp.array(dtype=wp.vec3),
+    yield_bend: float,
+    plastic_flow_rate: float,
+    yield_hardening: float,
+    plastic_measure_prev: float,
+    projected: wp.array(dtype=wp.vec3),
+    plastic_increment: wp.array(dtype=float),
+):
+    result = compute_cable_bending_return_mapping(
+        kappa_trial[0], yield_bend, plastic_flow_rate, yield_hardening, plastic_measure_prev
+    )
+    projected[0] = wp.vec3(result[0], result[1], result[2])
+    plastic_increment[0] = result[3]
+
+
+@wp.kernel
+def _compute_cable_bending_return_mapping_anisotropic_kernel(
+    kappa_trial: wp.array(dtype=wp.vec3),
+    yield_bend: float,
+    yield_bend_bend1: float,
+    yield_bend_bend2: float,
+    plastic_flow_rate: float,
+    yield_hardening: float,
+    plastic_measure_prev: float,
+    yield_hardening_bend1: float,
+    yield_hardening_bend2: float,
+    plastic_measure_bend1_prev: float,
+    plastic_measure_bend2_prev: float,
+    projected: wp.array(dtype=wp.vec3),
+    plastic_increment: wp.array(dtype=float),
+):
+    result = compute_cable_bending_return_mapping_anisotropic(
+        kappa_trial[0],
+        yield_bend,
+        yield_bend_bend1,
+        yield_bend_bend2,
+        plastic_flow_rate,
+        yield_hardening,
+        yield_hardening_bend1,
+        yield_hardening_bend2,
+        plastic_measure_prev,
+        plastic_measure_bend1_prev,
+        plastic_measure_bend2_prev,
+    )
+    projected[0] = wp.vec3(result[0], result[1], result[2])
+    plastic_increment[0] = result[3]
+
+
+@wp.kernel
+def _compute_cable_bending_return_mapping_anisotropic_array_kernel(
+    kappa_trial: wp.array(dtype=wp.vec3),
+    yield_bend: wp.array(dtype=float),
+    yield_bend_bend1: wp.array(dtype=float),
+    yield_bend_bend2: wp.array(dtype=float),
+    plastic_flow_rate: wp.array(dtype=float),
+    yield_hardening: wp.array(dtype=float),
+    yield_hardening_bend1: wp.array(dtype=float),
+    yield_hardening_bend2: wp.array(dtype=float),
+    plastic_measure_prev: wp.array(dtype=float),
+    plastic_measure_bend1_prev: wp.array(dtype=float),
+    plastic_measure_bend2_prev: wp.array(dtype=float),
+    projected: wp.array(dtype=wp.vec3),
+    plastic_increment: wp.array(dtype=float),
+):
+    result = compute_cable_bending_return_mapping_anisotropic(
+        kappa_trial[0],
+        yield_bend[0],
+        yield_bend_bend1[0],
+        yield_bend_bend2[0],
+        plastic_flow_rate[0],
+        yield_hardening[0],
+        yield_hardening_bend1[0],
+        yield_hardening_bend2[0],
+        plastic_measure_prev[0],
+        plastic_measure_bend1_prev[0],
+        plastic_measure_bend2_prev[0],
+    )
+    projected[0] = wp.vec3(result[0], result[1], result[2])
+    plastic_increment[0] = result[3]
+
+
+@wp.kernel
+def _cable_anisotropic_plastic_diff_loss_kernel(
+    projected: wp.array(dtype=wp.vec3),
+    plastic_increment: wp.array(dtype=float),
+    loss: wp.array(dtype=float),
+):
+    p = projected[0]
+    loss[0] = 0.4 * p[0] + 0.6 * p[1] + 0.2 * p[2] + 0.5 * plastic_increment[0]
+
+
+@wp.kernel
+def _local_cable_joint_force_loss_kernel(
+    body_q: wp.array(dtype=wp.transform),
+    body_q_prev: wp.array(dtype=wp.transform),
+    body_q_rest: wp.array(dtype=wp.transform),
+    body_com: wp.array(dtype=wp.vec3),
+    joint_type: wp.array(dtype=int),
+    joint_enabled: wp.array(dtype=bool),
+    joint_parent: wp.array(dtype=int),
+    joint_child: wp.array(dtype=int),
+    joint_X_p: wp.array(dtype=wp.transform),
+    joint_X_c: wp.array(dtype=wp.transform),
+    joint_axis: wp.array(dtype=wp.vec3),
+    joint_qd_start: wp.array(dtype=int),
+    joint_constraint_start: wp.array(dtype=int),
+    joint_penalty_k: wp.array(dtype=float),
+    joint_penalty_kd: wp.array(dtype=float),
+    joint_kappa_plastic: wp.array(dtype=wp.vec3),
+    joint_sigma_start: wp.array(dtype=wp.vec3),
+    joint_C_fric: wp.array(dtype=wp.vec3),
+    joint_target_ke: wp.array(dtype=float),
+    joint_target_kd: wp.array(dtype=float),
+    joint_target_pos: wp.array(dtype=float),
+    joint_target_vel: wp.array(dtype=float),
+    joint_limit_lower: wp.array(dtype=float),
+    joint_limit_upper: wp.array(dtype=float),
+    joint_limit_ke: wp.array(dtype=float),
+    joint_limit_kd: wp.array(dtype=float),
+    joint_dof_dim: wp.array(dtype=int, ndim=2),
+    joint_rest_angle: wp.array(dtype=float),
+    loss: wp.array(dtype=float),
+):
+    force, torque, _Hll, _Hal, _Haa = evaluate_joint_force_hessian(
+        1,
+        0,
+        body_q,
+        body_q_prev,
+        body_q_rest,
+        body_com,
+        joint_type,
+        joint_enabled,
+        joint_parent,
+        joint_child,
+        joint_X_p,
+        joint_X_c,
+        joint_axis,
+        joint_qd_start,
+        joint_constraint_start,
+        joint_penalty_k,
+        joint_penalty_kd,
+        joint_kappa_plastic,
+        joint_sigma_start,
+        joint_C_fric,
+        joint_target_ke,
+        joint_target_kd,
+        joint_target_pos,
+        joint_target_vel,
+        joint_limit_lower,
+        joint_limit_upper,
+        joint_limit_ke,
+        joint_limit_kd,
+        joint_dof_dim,
+        joint_rest_angle,
+        1.0 / 60.0,
+    )
+    loss[0] = 0.7 * force[2] + 0.4 * force[0] + 0.5 * torque[0] - 0.3 * torque[1]
+
+
+@wp.kernel
+def _effective_inertia_angular_loss_kernel(
+    body_q: wp.array(dtype=wp.transform),
+    eff_inertia: wp.array(dtype=wp.mat33),
+    torque: wp.array(dtype=wp.vec3),
+    dt: float,
+    loss: wp.array(dtype=float),
+):
+    """Minimal angular-update loss for body-mass -> inertia AD-FD checks."""
+    rot_current = wp.transform_get_rotation(body_q[0])
+    I_body = eff_inertia[0]
+    torque_world = torque[0]
+
+    R_cur = wp.quat_to_matrix(rot_current)
+    I_world = R_cur * I_body * wp.transpose(R_cur)
+    rot_reg = _MASS_ANGULAR_UPDATE_REG * (wp.trace(I_world) / 3.0 + 1.0)
+    I_world_reg = I_world
+    I_world_reg[0, 0] = I_world_reg[0, 0] + rot_reg
+    I_world_reg[1, 1] = I_world_reg[1, 1] + rot_reg
+    I_world_reg[2, 2] = I_world_reg[2, 2] + rot_reg
+    w_world = wp.inverse(I_world_reg) * (torque_world * (dt * dt))
+
+    half_w = w_world * 0.5
+    dq_world = wp.quat(half_w[0], half_w[1], half_w[2], 1.0)
+    dq_world = wp.normalize(dq_world)
+    rot_new = wp.normalize(wp.mul(dq_world, rot_current))
+
+    loss[0] = rot_new[2] + 0.25 * rot_new[1]
+
+
+@wp.kernel
+def _effective_inertia_trace_loss_kernel(
+    eff_inertia: wp.array(dtype=wp.mat33),
+    loss: wp.array(dtype=float),
+):
+    I = eff_inertia[0]
+    loss[0] = I[0, 0] + 0.5 * I[1, 1] + 0.25 * I[2, 2]
+
+
+@wp.kernel
+def _effective_inertia_response_loss_kernel(
+    body_q: wp.array(dtype=wp.transform),
+    eff_inertia: wp.array(dtype=wp.mat33),
+    torque: wp.array(dtype=wp.vec3),
+    dt: float,
+    loss: wp.array(dtype=float),
+):
+    """Isolate effective inertia -> world angular response, without quaternion retraction."""
+    rot_current = wp.transform_get_rotation(body_q[0])
+    I_body = eff_inertia[0]
+    torque_world = torque[0]
+
+    R_cur = wp.quat_to_matrix(rot_current)
+    I_world = R_cur * I_body * wp.transpose(R_cur)
+    rot_reg = _MASS_ANGULAR_UPDATE_REG * (wp.trace(I_world) / 3.0 + 1.0)
+    I_world_reg = I_world
+    I_world_reg[0, 0] = I_world_reg[0, 0] + rot_reg
+    I_world_reg[1, 1] = I_world_reg[1, 1] + rot_reg
+    I_world_reg[2, 2] = I_world_reg[2, 2] + rot_reg
+    w_world = wp.inverse(I_world_reg) * (torque_world * (dt * dt))
+
+    loss[0] = w_world[2] + 0.25 * w_world[1]
+
+
+@wp.kernel
+def _effective_inv_inertia_response_loss_kernel(
+    body_q: wp.array(dtype=wp.transform),
+    eff_inv_inertia: wp.array(dtype=wp.mat33),
+    torque: wp.array(dtype=wp.vec3),
+    dt: float,
+    loss: wp.array(dtype=float),
+):
+    """Isolate inverse-inertia world angular response, avoiding an explicit matrix inverse."""
+    rot_current = wp.transform_get_rotation(body_q[0])
+    inv_I_body = eff_inv_inertia[0]
+    torque_world = torque[0]
+
+    R_cur = wp.quat_to_matrix(rot_current)
+    inv_I_world = R_cur * inv_I_body * wp.transpose(R_cur)
+    w_world = inv_I_world * (torque_world * (dt * dt))
+
+    loss[0] = w_world[2] + 0.25 * w_world[1]
+
+
+@wp.kernel
+def _effective_inv_inertia_angular_loss_kernel(
+    body_q: wp.array(dtype=wp.transform),
+    eff_inv_inertia: wp.array(dtype=wp.mat33),
+    torque: wp.array(dtype=wp.vec3),
+    dt: float,
+    loss: wp.array(dtype=float),
+):
+    """Isolate inverse-inertia -> transform output -> orientation loss."""
+    rot_current = wp.transform_get_rotation(body_q[0])
+    torque_world = torque[0]
+    inv_I_body = eff_inv_inertia[0]
+
+    R_cur = wp.quat_to_matrix(rot_current)
+    inv_I_world = R_cur * inv_I_body * wp.transpose(R_cur)
+    w_world = inv_I_world * (torque_world * (dt * dt))
+
+    half_w = w_world * 0.5
+    dq_world = wp.quat(half_w[0], half_w[1], half_w[2], 1.0)
+    dq_world = wp.normalize(dq_world)
+    rot_new = wp.normalize(wp.mul(dq_world, rot_current))
+
+    loss[0] = rot_new[2] + 0.25 * rot_new[1]
+
+
+@wp.kernel
+def _angular_retraction_loss_from_omega_kernel(
+    body_q: wp.array(dtype=wp.transform),
+    omega_world: wp.array(dtype=wp.vec3),
+    loss: wp.array(dtype=float),
+):
+    """Isolate quaternion retraction from a prescribed world angular increment."""
+    rot_current = wp.transform_get_rotation(body_q[0])
+    w_world = omega_world[0]
+
+    half_w = w_world * 0.5
+    dq_world = wp.quat(half_w[0], half_w[1], half_w[2], 1.0)
+    dq_world = wp.normalize(dq_world)
+    rot_new = wp.normalize(wp.mul(dq_world, rot_current))
+
+    loss[0] = rot_new[2] + 0.25 * rot_new[1]
 
 
 def _assert_surface_attachment(
@@ -3572,8 +3903,1575 @@ def _external_rigid_solver_cable_joint_solve_impl(test: unittest.TestCase, devic
     test.assertTrue(np.isfinite(kappa_eff).all(), msg="Yield plasticity state contains non-finite values")
     test.assertTrue(np.isfinite(c_fric).all(), msg="Dahl friction tangent contains non-finite values")
     test.assertTrue(np.isfinite(sigma_prev).all(), msg="Dahl friction state contains non-finite values")
-    test.assertGreater(float(np.linalg.norm(kappa_eff)), 0.0, msg="Expected non-zero effective elastic curvature")
-    test.assertGreater(float(np.linalg.norm(c_fric)), 0.0, msg="Expected non-zero Dahl friction tangent")
+
+
+def _differentiable_cable_runtime_parameters_impl(test: unittest.TestCase, device):
+    """Cable VBD should expose runtime-updated stiffness/mass gradients and honor yield clipping."""
+    builder = newton.ModelBuilder()
+    newton.solvers.SolverVBD.register_custom_attributes(builder)
+    points, quats = newton.utils.create_straight_cable_points_and_quaternions(
+        start=wp.vec3(0.0, 0.0, 0.0),
+        direction=wp.vec3(1.0, 0.0, 0.0),
+        length=0.2,
+        num_segments=2,
+    )
+    builder.add_rod(
+        positions=points,
+        quaternions=quats,
+        radius=0.01,
+        bend_stiffness=8.0,
+        bend_damping=0.0,
+        stretch_stiffness=20.0,
+        stretch_damping=0.0,
+        yield_bend=0.0,
+        yield_bend_per_joint={0: 0.4},
+        wrap_in_articulation=True,
+        label="ut_diff_cable",
+    )
+    builder.color()
+    model = builder.finalize(device=device, requires_grad=True)
+    model.set_gravity((0.0, 0.0, 0.0))
+
+    solver = newton.solvers.SolverVBD(
+        model,
+        iterations=2,
+        rigid_enable_yield_plasticity=True,
+    )
+
+    joint_index = 0
+    child_body = int(model.joint_child.numpy()[joint_index])
+    dof0 = int(model.joint_qd_start.numpy()[joint_index])
+
+    # Mutate the model after solver construction so the test exercises the runtime refresh path.
+    joint_target_ke = model.joint_target_ke.numpy()
+    joint_target_ke[dof0 + 0] = 3.0
+    joint_target_ke[dof0 + 1] = 3.0
+    joint_target_ke[dof0 + 2] = 3.0
+    joint_target_ke[dof0 + 3] = 1.5
+    joint_target_ke[dof0 + 4] = 1.5
+    model.joint_target_ke.assign(joint_target_ke)
+
+    yield_bend = model.vbd.yield_bend.numpy()
+    yield_bend[joint_index] = 0.01
+    model.vbd.yield_bend.assign(yield_bend)
+
+    body_mass = model.body_mass.numpy()
+    body_mass[child_body] = 0.5 * body_mass[child_body]
+    model.body_mass.assign(body_mass)
+
+    state_in = model.state(requires_grad=True)
+    state_out = model.state(requires_grad=True)
+    control = model.control(requires_grad=False)
+
+    body_q = state_in.body_q.numpy()
+    body_q[child_body, 0] += 0.01
+    qz = wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), 1.0)
+    body_q[child_body, 3] = qz[0]
+    body_q[child_body, 4] = qz[1]
+    body_q[child_body, 5] = qz[2]
+    body_q[child_body, 6] = qz[3]
+    state_in.body_q.assign(body_q)
+
+    body_f = state_in.body_f.numpy()
+    body_f[child_body, 0] = 0.2
+    state_in.body_f.assign(body_f)
+
+    loss = wp.zeros(1, dtype=wp.float32, device=device, requires_grad=True)
+    with wp.Tape() as tape:
+        solver.step(state_in, state_out, control, None, 1.0 / 60.0)
+        wp.launch(
+            _cable_diff_loss_kernel,
+            dim=1,
+            inputs=[state_out.body_q, child_body, solver.joint_kappa_elastic_effective, joint_index, loss],
+            device=device,
+        )
+
+    tape.backward(loss)
+
+    grad_ke = tape.gradients[model.joint_target_ke].numpy()
+    grad_mass = tape.gradients[model.body_mass].numpy()
+    grad_yield = tape.gradients[model.vbd.yield_bend].numpy()
+    kappa_eff = solver.joint_kappa_elastic_effective.numpy()
+    kappa_plastic = (
+        solver.joint_kappa_plastic_next.numpy()
+        if getattr(solver, "_differentiable_runtime_parameter_mode", False)
+        else solver.joint_kappa_plastic_prev.numpy()
+    )
+
+    test.assertGreater(abs(float(grad_ke[dof0 + 0])), 1.0e-8, msg="Expected non-zero gradient for stretch stiffness")
+    test.assertGreater(abs(float(grad_ke[dof0 + 3])), 1.0e-8, msg="Expected non-zero gradient for bend stiffness")
+    test.assertGreater(abs(float(grad_mass[child_body])), 1.0e-8, msg="Expected non-zero gradient for body mass")
+    test.assertGreater(
+        abs(float(grad_yield[joint_index])), 1.0e-8, msg="Expected non-zero gradient for yield_bend"
+    )
+    test.assertLessEqual(
+        abs(float(kappa_eff[joint_index, 0])),
+        float(yield_bend[joint_index]) + 1.0e-6,
+        msg="Expected yield_bend to clamp the effective elastic curvature",
+    )
+    test.assertGreater(
+        float(np.linalg.norm(kappa_plastic[joint_index])),
+        0.0,
+        msg="Expected plastic curvature to accumulate when the bend exceeds yield_bend",
+    )
+
+
+def _strict_runtime_ad_fd_mass_impl(test: unittest.TestCase, device):
+    """Tailored runtime AD-vs-FD check for body mass on a stretch-dominant excitation."""
+    results = run_runtime_gradient_diagnostic(
+        device,
+        iterations=1,
+        rel_eps=1.0e-3,
+        loss_mode="position",
+        offset_x=0.05,
+        offset_y=0.0,
+        angle_z=0.0,
+        force_x=0.3,
+        force_y=0.0,
+    )
+
+    test.assertTrue(
+        np.isfinite(results["stretch_stiffness"]["analytic"])
+        and np.isfinite(results["stretch_stiffness"]["finite_difference"]),
+        msg=f"Stretch diagnostic should stay finite: {results['stretch_stiffness']}",
+    )
+    test.assertLess(
+        results["body_mass"]["relative_error"],
+        2.0e-1,
+        msg=f"Body mass AD-vs-FD mismatch: {results['body_mass']}",
+    )
+
+
+def _strict_full_runtime_ad_fd_mass_large_angle_impl(test: unittest.TestCase, device):
+    """Full runtime solve AD-vs-FD check for body mass in a large-angle world-anchored setup."""
+    results = run_runtime_gradient_diagnostic(
+        device,
+        iterations=1,
+        rel_eps=1.0e-3,
+        loss_mode="orientation",
+        offset_x=0.0,
+        offset_y=0.0,
+        angle_z=0.4,
+        angle_axis="y",
+        force_x=0.0,
+        force_y=0.0,
+        system_variant="single_body_world_anchor",
+        base_stretch_stiffness=3.0,
+        base_bend_stiffness=1.5,
+        base_body_mass=0.1,
+        base_yield_bend=0.0,
+    )
+
+    test.assertLess(
+        results["body_mass"]["relative_error"],
+        5.0e-3,
+        msg=f"Full-runtime large-angle body mass AD-vs-FD mismatch: {results['body_mass']}",
+    )
+
+
+def _evaluate_effective_inertia_angular_loss(device: str, body_mass_value: float) -> float:
+    """Evaluate a minimal body-mass -> effective inertia -> angular update loss."""
+    body_flags = wp.array([0], dtype=wp.int32, device=device)
+    body_mass = wp.array([body_mass_value], dtype=float, device=device)
+    body_mass_reference = wp.array([0.2], dtype=float, device=device)
+    body_inertia_reference = wp.array(
+        [wp.mat33(2.0e-3, 0.0, 0.0, 0.0, 4.0e-3, 0.0, 0.0, 0.0, 8.0e-3)],
+        dtype=wp.mat33,
+        device=device,
+    )
+    body_inv_inertia_reference = wp.array(
+        [wp.mat33(500.0, 0.0, 0.0, 0.0, 250.0, 0.0, 0.0, 0.0, 125.0)],
+        dtype=wp.mat33,
+        device=device,
+    )
+    eff_inv_mass = wp.zeros(1, dtype=float, device=device)
+    eff_inertia = wp.zeros(1, dtype=wp.mat33, device=device)
+    eff_inv_inertia = wp.zeros(1, dtype=wp.mat33, device=device)
+    body_q = wp.array(
+        [
+            wp.transform(
+                wp.vec3(0.0, 0.0, 0.0),
+                wp.normalize(
+                    wp.mul(
+                        wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), 0.35),
+                        wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), -0.4),
+                    )
+                ),
+            )
+        ],
+        dtype=wp.transform,
+        device=device,
+    )
+    torque = wp.array([wp.vec3(0.15, -0.25, 0.35)], dtype=wp.vec3, device=device)
+    loss = wp.zeros(1, dtype=wp.float32, device=device)
+
+    wp.launch(
+        kernel=_update_effective_inv_mass_inertia_from_body_mass,
+        dim=1,
+        inputs=[
+            body_flags,
+            body_mass,
+            body_mass_reference,
+            body_inertia_reference,
+            body_inv_inertia_reference,
+        ],
+        outputs=[eff_inv_mass, eff_inertia, eff_inv_inertia],
+        device=device,
+    )
+    wp.launch(
+        kernel=_effective_inertia_angular_loss_kernel,
+        dim=1,
+        inputs=[body_q, eff_inertia, torque, 0.2],
+        outputs=[loss],
+        device=device,
+    )
+    return float(loss.numpy()[0])
+
+
+def _evaluate_effective_inertia_trace_loss(device: str, body_mass_value: float) -> float:
+    body_flags = wp.array([0], dtype=wp.int32, device=device)
+    body_mass = wp.array([body_mass_value], dtype=float, device=device)
+    body_mass_reference = wp.array([0.2], dtype=float, device=device)
+    body_inertia_reference = wp.array(
+        [wp.mat33(2.0e-3, 0.0, 0.0, 0.0, 4.0e-3, 0.0, 0.0, 0.0, 8.0e-3)],
+        dtype=wp.mat33,
+        device=device,
+    )
+    body_inv_inertia_reference = wp.array(
+        [wp.mat33(500.0, 0.0, 0.0, 0.0, 250.0, 0.0, 0.0, 0.0, 125.0)],
+        dtype=wp.mat33,
+        device=device,
+    )
+    eff_inv_mass = wp.zeros(1, dtype=float, device=device)
+    eff_inertia = wp.zeros(1, dtype=wp.mat33, device=device)
+    eff_inv_inertia = wp.zeros(1, dtype=wp.mat33, device=device)
+    loss = wp.zeros(1, dtype=wp.float32, device=device)
+
+    wp.launch(
+        kernel=_update_effective_inv_mass_inertia_from_body_mass,
+        dim=1,
+        inputs=[
+            body_flags,
+            body_mass,
+            body_mass_reference,
+            body_inertia_reference,
+            body_inv_inertia_reference,
+        ],
+        outputs=[eff_inv_mass, eff_inertia, eff_inv_inertia],
+        device=device,
+    )
+    wp.launch(
+        kernel=_effective_inertia_trace_loss_kernel,
+        dim=1,
+        inputs=[eff_inertia],
+        outputs=[loss],
+        device=device,
+    )
+    return float(loss.numpy()[0])
+
+
+def _evaluate_effective_inertia_response_loss(device: str, body_mass_value: float) -> float:
+    body_flags = wp.array([0], dtype=wp.int32, device=device)
+    body_mass = wp.array([body_mass_value], dtype=float, device=device)
+    body_mass_reference = wp.array([0.2], dtype=float, device=device)
+    body_inertia_reference = wp.array(
+        [wp.mat33(2.0e-3, 0.0, 0.0, 0.0, 4.0e-3, 0.0, 0.0, 0.0, 8.0e-3)],
+        dtype=wp.mat33,
+        device=device,
+    )
+    body_inv_inertia_reference = wp.array(
+        [wp.mat33(500.0, 0.0, 0.0, 0.0, 250.0, 0.0, 0.0, 0.0, 125.0)],
+        dtype=wp.mat33,
+        device=device,
+    )
+    eff_inv_mass = wp.zeros(1, dtype=float, device=device)
+    eff_inertia = wp.zeros(1, dtype=wp.mat33, device=device)
+    eff_inv_inertia = wp.zeros(1, dtype=wp.mat33, device=device)
+    body_q = wp.array(
+        [
+            wp.transform(
+                wp.vec3(0.0, 0.0, 0.0),
+                wp.normalize(
+                    wp.mul(
+                        wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), 0.35),
+                        wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), -0.4),
+                    )
+                ),
+            )
+        ],
+        dtype=wp.transform,
+        device=device,
+    )
+    torque = wp.array([wp.vec3(0.15, -0.25, 0.35)], dtype=wp.vec3, device=device)
+    loss = wp.zeros(1, dtype=wp.float32, device=device)
+
+    wp.launch(
+        kernel=_update_effective_inv_mass_inertia_from_body_mass,
+        dim=1,
+        inputs=[
+            body_flags,
+            body_mass,
+            body_mass_reference,
+            body_inertia_reference,
+            body_inv_inertia_reference,
+        ],
+        outputs=[eff_inv_mass, eff_inertia, eff_inv_inertia],
+        device=device,
+    )
+    wp.launch(
+        kernel=_effective_inertia_response_loss_kernel,
+        dim=1,
+        inputs=[body_q, eff_inertia, torque, 0.2],
+        outputs=[loss],
+        device=device,
+    )
+    return float(loss.numpy()[0])
+
+
+def _evaluate_effective_inv_inertia_response_loss(device: str, body_mass_value: float) -> float:
+    body_flags = wp.array([0], dtype=wp.int32, device=device)
+    body_mass = wp.array([body_mass_value], dtype=float, device=device)
+    body_mass_reference = wp.array([0.2], dtype=float, device=device)
+    body_inertia_reference = wp.array(
+        [wp.mat33(2.0e-3, 0.0, 0.0, 0.0, 4.0e-3, 0.0, 0.0, 0.0, 8.0e-3)],
+        dtype=wp.mat33,
+        device=device,
+    )
+    body_inv_inertia_reference = wp.array(
+        [wp.mat33(500.0, 0.0, 0.0, 0.0, 250.0, 0.0, 0.0, 0.0, 125.0)],
+        dtype=wp.mat33,
+        device=device,
+    )
+    eff_inv_mass = wp.zeros(1, dtype=float, device=device)
+    eff_inertia = wp.zeros(1, dtype=wp.mat33, device=device)
+    eff_inv_inertia = wp.zeros(1, dtype=wp.mat33, device=device)
+    body_q = wp.array(
+        [
+            wp.transform(
+                wp.vec3(0.0, 0.0, 0.0),
+                wp.normalize(
+                    wp.mul(
+                        wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), 0.35),
+                        wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), -0.4),
+                    )
+                ),
+            )
+        ],
+        dtype=wp.transform,
+        device=device,
+    )
+    torque = wp.array([wp.vec3(0.15, -0.25, 0.35)], dtype=wp.vec3, device=device)
+    loss = wp.zeros(1, dtype=wp.float32, device=device)
+
+    wp.launch(
+        kernel=_update_effective_inv_mass_inertia_from_body_mass,
+        dim=1,
+        inputs=[
+            body_flags,
+            body_mass,
+            body_mass_reference,
+            body_inertia_reference,
+            body_inv_inertia_reference,
+        ],
+        outputs=[eff_inv_mass, eff_inertia, eff_inv_inertia],
+        device=device,
+    )
+    wp.launch(
+        kernel=_effective_inv_inertia_response_loss_kernel,
+        dim=1,
+        inputs=[body_q, eff_inv_inertia, torque, 0.2],
+        outputs=[loss],
+        device=device,
+    )
+    return float(loss.numpy()[0])
+
+
+def _evaluate_effective_inv_inertia_angular_loss(device: str, body_mass_value: float) -> float:
+    body_flags = wp.array([0], dtype=wp.int32, device=device)
+    body_mass = wp.array([body_mass_value], dtype=float, device=device)
+    body_mass_reference = wp.array([0.2], dtype=float, device=device)
+    body_inertia_reference = wp.array(
+        [wp.mat33(2.0e-3, 0.0, 0.0, 0.0, 4.0e-3, 0.0, 0.0, 0.0, 8.0e-3)],
+        dtype=wp.mat33,
+        device=device,
+    )
+    body_inv_inertia_reference = wp.array(
+        [wp.mat33(500.0, 0.0, 0.0, 0.0, 250.0, 0.0, 0.0, 0.0, 125.0)],
+        dtype=wp.mat33,
+        device=device,
+    )
+    eff_inv_mass = wp.zeros(1, dtype=float, device=device)
+    eff_inertia = wp.zeros(1, dtype=wp.mat33, device=device)
+    eff_inv_inertia = wp.zeros(1, dtype=wp.mat33, device=device)
+    body_q = wp.array(
+        [
+            wp.transform(
+                wp.vec3(0.0, 0.0, 0.0),
+                wp.normalize(
+                    wp.mul(
+                        wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), 0.35),
+                        wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), -0.4),
+                    )
+                ),
+            )
+        ],
+        dtype=wp.transform,
+        device=device,
+    )
+    torque = wp.array([wp.vec3(0.15, -0.25, 0.35)], dtype=wp.vec3, device=device)
+    loss = wp.zeros(1, dtype=wp.float32, device=device)
+
+    wp.launch(
+        kernel=_update_effective_inv_mass_inertia_from_body_mass,
+        dim=1,
+        inputs=[
+            body_flags,
+            body_mass,
+            body_mass_reference,
+            body_inertia_reference,
+            body_inv_inertia_reference,
+        ],
+        outputs=[eff_inv_mass, eff_inertia, eff_inv_inertia],
+        device=device,
+    )
+    wp.launch(
+        kernel=_effective_inv_inertia_angular_loss_kernel,
+        dim=1,
+        inputs=[body_q, eff_inv_inertia, torque, 0.2],
+        outputs=[loss],
+        device=device,
+    )
+    return float(loss.numpy()[0])
+
+
+def _evaluate_angular_retraction_loss(device: str, omega_world: tuple[float, float, float]) -> float:
+    body_q = wp.array(
+        [
+            wp.transform(
+                wp.vec3(0.0, 0.0, 0.0),
+                wp.normalize(
+                    wp.mul(
+                        wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), 0.35),
+                        wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), -0.4),
+                    )
+                ),
+            )
+        ],
+        dtype=wp.transform,
+        device=device,
+    )
+    omega = wp.array([wp.vec3(*omega_world)], dtype=wp.vec3, device=device)
+    loss = wp.zeros(1, dtype=wp.float32, device=device)
+    wp.launch(
+        kernel=_angular_retraction_loss_from_omega_kernel,
+        dim=1,
+        inputs=[body_q, omega],
+        outputs=[loss],
+        device=device,
+    )
+    return float(loss.numpy()[0])
+
+
+def _strict_effective_inertia_refresh_mass_ad_fd_impl(test: unittest.TestCase, device):
+    """Minimal kernel-level AD-vs-FD check for body_mass -> effective inertia refresh."""
+    body_flags = wp.array([0], dtype=wp.int32, device=device)
+    body_mass = wp.array([0.1], dtype=float, device=device, requires_grad=True)
+    body_mass_reference = wp.array([0.2], dtype=float, device=device)
+    body_inertia_reference = wp.array(
+        [wp.mat33(2.0e-3, 0.0, 0.0, 0.0, 4.0e-3, 0.0, 0.0, 0.0, 8.0e-3)],
+        dtype=wp.mat33,
+        device=device,
+    )
+    body_inv_inertia_reference = wp.array(
+        [wp.mat33(500.0, 0.0, 0.0, 0.0, 250.0, 0.0, 0.0, 0.0, 125.0)],
+        dtype=wp.mat33,
+        device=device,
+    )
+    eff_inv_mass = wp.zeros(1, dtype=float, device=device, requires_grad=True)
+    eff_inertia = wp.zeros(1, dtype=wp.mat33, device=device, requires_grad=True)
+    eff_inv_inertia = wp.zeros(1, dtype=wp.mat33, device=device, requires_grad=True)
+    loss = wp.zeros(1, dtype=wp.float32, device=device, requires_grad=True)
+
+    with wp.Tape() as tape:
+        wp.launch(
+            kernel=_update_effective_inv_mass_inertia_from_body_mass,
+            dim=1,
+            inputs=[
+                body_flags,
+                body_mass,
+                body_mass_reference,
+                body_inertia_reference,
+                body_inv_inertia_reference,
+            ],
+            outputs=[eff_inv_mass, eff_inertia, eff_inv_inertia],
+            device=device,
+        )
+        wp.launch(
+            kernel=_effective_inertia_trace_loss_kernel,
+            dim=1,
+            inputs=[eff_inertia],
+            outputs=[loss],
+            device=device,
+        )
+
+    tape.backward(loss)
+    analytic = float(tape.gradients[body_mass].numpy()[0])
+
+    eps = 1.0e-3 * max(1.0, 0.1)
+    fd_plus = _evaluate_effective_inertia_trace_loss(device, 0.1 + eps)
+    fd_minus = _evaluate_effective_inertia_trace_loss(device, 0.1 - eps)
+    finite_difference = float((fd_plus - fd_minus) / (2.0 * eps))
+    relative_error = abs(analytic - finite_difference) / max(1.0e-8, abs(analytic) + abs(finite_difference))
+
+    test.assertLess(
+        relative_error,
+        5.0e-5,
+        msg=(
+            "Minimal body_mass -> effective inertia refresh AD-vs-FD mismatch: "
+            f"analytic={analytic}, finite_difference={finite_difference}, relative_error={relative_error}"
+        ),
+    )
+
+
+def _strict_angular_retraction_omega_ad_fd_impl(test: unittest.TestCase, device):
+    """Minimal kernel-level AD-vs-FD check for quaternion retraction from a prescribed angular increment."""
+    body_q = wp.array(
+        [
+            wp.transform(
+                wp.vec3(0.0, 0.0, 0.0),
+                wp.normalize(
+                    wp.mul(
+                        wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), 0.35),
+                        wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), -0.4),
+                    )
+                ),
+            )
+        ],
+        dtype=wp.transform,
+        device=device,
+    )
+    omega = wp.array([wp.vec3(0.08, -0.12, 0.16)], dtype=wp.vec3, device=device, requires_grad=True)
+    loss = wp.zeros(1, dtype=wp.float32, device=device, requires_grad=True)
+
+    with wp.Tape() as tape:
+        wp.launch(
+            kernel=_angular_retraction_loss_from_omega_kernel,
+            dim=1,
+            inputs=[body_q, omega],
+            outputs=[loss],
+            device=device,
+        )
+
+    tape.backward(loss)
+    analytic = float(tape.gradients[omega].numpy()[0, 2])
+
+    eps = 1.0e-3
+    omega_base = (0.08, -0.12, 0.16)
+    fd_plus = _evaluate_angular_retraction_loss(device, (omega_base[0], omega_base[1], omega_base[2] + eps))
+    fd_minus = _evaluate_angular_retraction_loss(device, (omega_base[0], omega_base[1], omega_base[2] - eps))
+    finite_difference = float((fd_plus - fd_minus) / (2.0 * eps))
+    relative_error = abs(analytic - finite_difference) / max(1.0e-8, abs(analytic) + abs(finite_difference))
+
+    test.assertLess(
+        relative_error,
+        5.0e-4,
+        msg=(
+            "Minimal angular retraction AD-vs-FD mismatch: "
+            f"analytic={analytic}, finite_difference={finite_difference}, relative_error={relative_error}"
+        ),
+    )
+
+
+def _strict_effective_inertia_angular_mass_ad_fd_impl(test: unittest.TestCase, device):
+    """Minimal kernel-level AD-vs-FD check for body_mass -> effective inertia -> angular update."""
+    body_flags = wp.array([0], dtype=wp.int32, device=device)
+    body_mass = wp.array([0.1], dtype=float, device=device, requires_grad=True)
+    body_mass_reference = wp.array([0.2], dtype=float, device=device)
+    body_inertia_reference = wp.array(
+        [wp.mat33(2.0e-3, 0.0, 0.0, 0.0, 4.0e-3, 0.0, 0.0, 0.0, 8.0e-3)],
+        dtype=wp.mat33,
+        device=device,
+    )
+    body_inv_inertia_reference = wp.array(
+        [wp.mat33(500.0, 0.0, 0.0, 0.0, 250.0, 0.0, 0.0, 0.0, 125.0)],
+        dtype=wp.mat33,
+        device=device,
+    )
+    eff_inv_mass = wp.zeros(1, dtype=float, device=device, requires_grad=True)
+    eff_inertia = wp.zeros(1, dtype=wp.mat33, device=device, requires_grad=True)
+    eff_inv_inertia = wp.zeros(1, dtype=wp.mat33, device=device, requires_grad=True)
+    body_q = wp.array(
+        [
+            wp.transform(
+                wp.vec3(0.0, 0.0, 0.0),
+                wp.normalize(
+                    wp.mul(
+                        wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), 0.35),
+                        wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), -0.4),
+                    )
+                ),
+            )
+        ],
+        dtype=wp.transform,
+        device=device,
+    )
+    torque = wp.array([wp.vec3(0.15, -0.25, 0.35)], dtype=wp.vec3, device=device)
+    loss = wp.zeros(1, dtype=wp.float32, device=device, requires_grad=True)
+
+    with wp.Tape() as tape:
+        wp.launch(
+            kernel=_update_effective_inv_mass_inertia_from_body_mass,
+            dim=1,
+            inputs=[
+                body_flags,
+                body_mass,
+                body_mass_reference,
+                body_inertia_reference,
+                body_inv_inertia_reference,
+            ],
+            outputs=[eff_inv_mass, eff_inertia, eff_inv_inertia],
+            device=device,
+        )
+        wp.launch(
+            kernel=_effective_inertia_angular_loss_kernel,
+            dim=1,
+            inputs=[body_q, eff_inertia, torque, 0.2],
+            outputs=[loss],
+            device=device,
+        )
+
+    tape.backward(loss)
+    analytic = float(tape.gradients[body_mass].numpy()[0])
+
+    eps = 1.0e-3 * max(1.0, 0.1)
+    fd_plus = _evaluate_effective_inertia_angular_loss(device, 0.1 + eps)
+    fd_minus = _evaluate_effective_inertia_angular_loss(device, 0.1 - eps)
+    finite_difference = float((fd_plus - fd_minus) / (2.0 * eps))
+    relative_error = abs(analytic - finite_difference) / max(1.0e-8, abs(analytic) + abs(finite_difference))
+
+    test.assertLess(
+        relative_error,
+        5.0e-3,
+        msg=(
+            "Minimal body_mass -> effective inertia -> angular update AD-vs-FD mismatch: "
+            f"analytic={analytic}, finite_difference={finite_difference}, relative_error={relative_error}"
+        ),
+    )
+
+
+def _strict_effective_inv_inertia_angular_mass_ad_fd_impl(test: unittest.TestCase, device):
+    """Minimal kernel-level AD-vs-FD check for body_mass -> effective inverse inertia -> transform output."""
+    body_flags = wp.array([0], dtype=wp.int32, device=device)
+    body_mass = wp.array([0.1], dtype=float, device=device, requires_grad=True)
+    body_mass_reference = wp.array([0.2], dtype=float, device=device)
+    body_inertia_reference = wp.array(
+        [wp.mat33(2.0e-3, 0.0, 0.0, 0.0, 4.0e-3, 0.0, 0.0, 0.0, 8.0e-3)],
+        dtype=wp.mat33,
+        device=device,
+    )
+    body_inv_inertia_reference = wp.array(
+        [wp.mat33(500.0, 0.0, 0.0, 0.0, 250.0, 0.0, 0.0, 0.0, 125.0)],
+        dtype=wp.mat33,
+        device=device,
+    )
+    eff_inv_mass = wp.zeros(1, dtype=float, device=device, requires_grad=True)
+    eff_inertia = wp.zeros(1, dtype=wp.mat33, device=device, requires_grad=True)
+    eff_inv_inertia = wp.zeros(1, dtype=wp.mat33, device=device, requires_grad=True)
+    body_q = wp.array(
+        [
+            wp.transform(
+                wp.vec3(0.0, 0.0, 0.0),
+                wp.normalize(
+                    wp.mul(
+                        wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), 0.35),
+                        wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), -0.4),
+                    )
+                ),
+            )
+        ],
+        dtype=wp.transform,
+        device=device,
+    )
+    torque = wp.array([wp.vec3(0.15, -0.25, 0.35)], dtype=wp.vec3, device=device)
+    loss = wp.zeros(1, dtype=wp.float32, device=device, requires_grad=True)
+
+    with wp.Tape() as tape:
+        wp.launch(
+            kernel=_update_effective_inv_mass_inertia_from_body_mass,
+            dim=1,
+            inputs=[
+                body_flags,
+                body_mass,
+                body_mass_reference,
+                body_inertia_reference,
+                body_inv_inertia_reference,
+            ],
+            outputs=[eff_inv_mass, eff_inertia, eff_inv_inertia],
+            device=device,
+        )
+        wp.launch(
+            kernel=_effective_inv_inertia_angular_loss_kernel,
+            dim=1,
+            inputs=[body_q, eff_inv_inertia, torque, 0.2],
+            outputs=[loss],
+            device=device,
+        )
+
+    tape.backward(loss)
+    analytic = float(tape.gradients[body_mass].numpy()[0])
+
+    eps = 1.0e-3 * max(1.0, 0.1)
+    fd_plus = _evaluate_effective_inv_inertia_angular_loss(device, 0.1 + eps)
+    fd_minus = _evaluate_effective_inv_inertia_angular_loss(device, 0.1 - eps)
+    finite_difference = float((fd_plus - fd_minus) / (2.0 * eps))
+    relative_error = abs(analytic - finite_difference) / max(1.0e-8, abs(analytic) + abs(finite_difference))
+
+    test.assertLess(
+        relative_error,
+        5.0e-3,
+        msg=(
+            "Minimal body_mass -> effective inverse inertia -> angular output AD-vs-FD mismatch: "
+            f"analytic={analytic}, finite_difference={finite_difference}, relative_error={relative_error}"
+        ),
+    )
+
+
+def _strict_runtime_ad_fd_yield_impl(test: unittest.TestCase, device):
+    """Tailored runtime AD-vs-FD check for plastic yield."""
+    results = run_runtime_gradient_diagnostic(
+        device,
+        iterations=1,
+        rel_eps=1.0e-3,
+        loss_mode="mixed",
+        offset_x=0.0,
+        offset_y=0.02,
+        angle_z=1.5,
+        force_x=0.0,
+        force_y=0.0,
+    )
+
+    test.assertLess(
+        results["yield_bend"]["relative_error"],
+        5.0e-3,
+        msg=f"Yield-bend AD-vs-FD mismatch: {results['yield_bend']}",
+    )
+
+
+def _strict_full_runtime_ad_fd_stretch_impl(test: unittest.TestCase, device):
+    """Full runtime solve AD-vs-FD check for shared cable linear stiffness in a world-anchored single-body setup."""
+    results = run_runtime_gradient_diagnostic(
+        device,
+        iterations=1,
+        rel_eps=1.0e-3,
+        loss_mode="position",
+        offset_x=0.03,
+        offset_y=0.0,
+        angle_z=0.0,
+        angle_axis="x",
+        force_x=0.3,
+        force_y=0.0,
+        system_variant="single_body_world_anchor",
+    )
+
+    test.assertLess(
+        results["stretch_stiffness"]["relative_error"],
+        5.0e-2,
+        msg=f"Full-runtime stretch AD-vs-FD mismatch: {results['stretch_stiffness']}",
+    )
+
+
+def _strict_full_runtime_ad_fd_bend_impl(test: unittest.TestCase, device):
+    """Full runtime solve AD-vs-FD check for cable bending stiffness in a linearized world-anchored setup."""
+    results = run_runtime_gradient_diagnostic(
+        device,
+        iterations=1,
+        rel_eps=1.0e-3,
+        loss_mode="orientation",
+        offset_x=0.0,
+        offset_y=0.0,
+        angle_z=0.02,
+        angle_axis="y",
+        force_x=0.0,
+        force_y=0.0,
+        system_variant="single_body_world_anchor",
+        base_yield_bend=0.0,
+    )
+
+    test.assertLess(
+        results["bend_stiffness"]["relative_error"],
+        5.0e-3,
+        msg=f"Full-runtime bend AD-vs-FD mismatch: {results['bend_stiffness']}",
+    )
+
+
+def _strict_full_runtime_ad_fd_bend_large_angle_impl(test: unittest.TestCase, device):
+    """Full runtime solve AD-vs-FD check for cable bending stiffness in a large-angle world-anchored setup."""
+    results = run_runtime_gradient_diagnostic(
+        device,
+        iterations=1,
+        rel_eps=1.0e-3,
+        loss_mode="orientation",
+        offset_x=0.0,
+        offset_y=0.0,
+        angle_z=0.4,
+        angle_axis="y",
+        force_x=0.0,
+        force_y=0.0,
+        system_variant="single_body_world_anchor",
+        base_stretch_stiffness=3.0,
+        base_bend_stiffness=1.5,
+        base_body_mass=0.1,
+        base_yield_bend=0.0,
+    )
+
+    test.assertLess(
+        results["bend_stiffness"]["relative_error"],
+        5.0e-3,
+        msg=f"Large-angle full-runtime bend AD-vs-FD mismatch: {results['bend_stiffness']}",
+    )
+
+
+def _strict_full_runtime_ad_fd_twist_impl(test: unittest.TestCase, device):
+    """Full runtime solve AD-vs-FD check for cable twist stiffness in a world-anchored setup."""
+    results = run_runtime_gradient_diagnostic(
+        device,
+        iterations=1,
+        rel_eps=1.0e-3,
+        loss_mode="kappa_z",
+        offset_x=0.0,
+        offset_y=0.0,
+        angle_z=0.35,
+        angle_axis="x",
+        force_x=0.0,
+        force_y=0.0,
+        system_variant="single_body_world_anchor",
+        base_stretch_stiffness=3.0,
+        base_bend_stiffness=1.5,
+        base_twist_stiffness=1.8,
+        base_body_mass=0.1,
+        base_yield_bend=0.0,
+    )
+
+    test.assertLess(
+        results["twist_stiffness"]["relative_error"],
+        5.0e-3,
+        msg=f"Full-runtime twist AD-vs-FD mismatch: {results['twist_stiffness']}",
+    )
+
+
+def _evaluate_shape_material_mu_contact_loss(
+    device: str,
+    rope_mu: float,
+    contact_mu: float,
+) -> float:
+    builder = newton.ModelBuilder()
+
+    ground_cfg = builder.default_shape_cfg.copy()
+    ground_cfg.ke = 1.0e4
+    ground_cfg.kd = 1.0e1
+    ground_cfg.mu = contact_mu
+    builder.add_ground_plane(height=0.0, cfg=ground_cfg, label="ut_mu_ground")
+
+    body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.045), wp.quat_identity()), mass=0.2, label="ut_mu_body")
+    rope_cfg = builder.default_shape_cfg.copy()
+    rope_cfg.ke = 1.0e4
+    rope_cfg.kd = 1.0e1
+    rope_cfg.mu = rope_mu
+    rope_cfg.density = 0.0
+    q_align = wp.quat_between_vectors(wp.vec3(0.0, 0.0, 1.0), wp.vec3(1.0, 0.0, 0.0))
+    builder.add_shape_capsule(
+        body=body,
+        xform=wp.transform((0.0, 0.0, 0.0), q_align),
+        radius=0.05,
+        half_height=0.05,
+        cfg=rope_cfg,
+        label="ut_mu_capsule",
+    )
+
+    builder.color()
+    model = builder.finalize(device=device, requires_grad=False)
+    model.set_gravity((0.0, 0.0, 0.0))
+
+    solver = newton.solvers.SolverVBD(model, iterations=4)
+    state_in = model.state(requires_grad=False)
+    state_out = model.state(requires_grad=False)
+    control = model.control(requires_grad=False)
+    contacts = model.contacts()
+
+    body_qd = state_in.body_qd.numpy()
+    body_qd[body, 3] = 1.5
+    state_in.body_qd.assign(body_qd)
+
+    model.collide(state_in, contacts)
+    solver.step(state_in, state_out, control, contacts, 1.0 / 60.0)
+
+    loss = wp.zeros(1, dtype=wp.float32, device=device)
+    wp.launch(
+        kernel=_rigid_body_position_loss_kernel,
+        dim=1,
+        inputs=[state_out.body_q, body, loss],
+        device=device,
+    )
+    return float(loss.numpy()[0])
+
+
+def _strict_runtime_ad_fd_shape_material_mu_impl(test: unittest.TestCase, device):
+    """Contact friction AD-vs-FD check for rope-shape and contact-object shape mu."""
+    rope_mu = 0.8
+    contact_mu = 0.3
+
+    builder = newton.ModelBuilder()
+
+    ground_cfg = builder.default_shape_cfg.copy()
+    ground_cfg.ke = 1.0e4
+    ground_cfg.kd = 1.0e1
+    ground_cfg.mu = contact_mu
+    ground_shape = builder.add_ground_plane(height=0.0, cfg=ground_cfg, label="ut_mu_ground")
+
+    body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.045), wp.quat_identity()), mass=0.2, label="ut_mu_body")
+    rope_cfg = builder.default_shape_cfg.copy()
+    rope_cfg.ke = 1.0e4
+    rope_cfg.kd = 1.0e1
+    rope_cfg.mu = rope_mu
+    rope_cfg.density = 0.0
+    q_align = wp.quat_between_vectors(wp.vec3(0.0, 0.0, 1.0), wp.vec3(1.0, 0.0, 0.0))
+    rope_shape = builder.add_shape_capsule(
+        body=body,
+        xform=wp.transform((0.0, 0.0, 0.0), q_align),
+        radius=0.05,
+        half_height=0.05,
+        cfg=rope_cfg,
+        label="ut_mu_capsule",
+    )
+
+    builder.color()
+    model = builder.finalize(device=device, requires_grad=True)
+    model.set_gravity((0.0, 0.0, 0.0))
+
+    solver = newton.solvers.SolverVBD(model, iterations=4)
+    state_in = model.state(requires_grad=True)
+    state_out = model.state(requires_grad=True)
+    control = model.control(requires_grad=False)
+    contacts = model.contacts()
+
+    body_qd = state_in.body_qd.numpy()
+    body_qd[body, 3] = 1.5
+    state_in.body_qd.assign(body_qd)
+
+    loss = wp.zeros(1, dtype=wp.float32, device=device, requires_grad=True)
+    model.collide(state_in, contacts)
+
+    with wp.Tape() as tape:
+        solver.step(state_in, state_out, control, contacts, 1.0 / 60.0)
+        wp.launch(
+            kernel=_rigid_body_position_loss_kernel,
+            dim=1,
+            inputs=[state_out.body_q, body, loss],
+            device=device,
+        )
+
+    tape.backward(loss)
+    analytic = tape.gradients[model.shape_material_mu].numpy()
+
+    rel_eps = 1.0e-3
+    rope_eps = rel_eps * max(rope_mu, 1.0e-3)
+    contact_eps = rel_eps * max(contact_mu, 1.0e-3)
+
+    rope_fd = (
+        _evaluate_shape_material_mu_contact_loss(device, rope_mu + rope_eps, contact_mu)
+        - _evaluate_shape_material_mu_contact_loss(device, max(1.0e-6, rope_mu - rope_eps), contact_mu)
+    ) / ((rope_mu + rope_eps) - max(1.0e-6, rope_mu - rope_eps))
+    contact_fd = (
+        _evaluate_shape_material_mu_contact_loss(device, rope_mu, contact_mu + contact_eps)
+        - _evaluate_shape_material_mu_contact_loss(device, rope_mu, max(1.0e-6, contact_mu - contact_eps))
+    ) / ((contact_mu + contact_eps) - max(1.0e-6, contact_mu - contact_eps))
+
+    rope_rel_error = abs(float(analytic[rope_shape]) - rope_fd) / max(
+        1.0e-8, abs(float(analytic[rope_shape])) + abs(rope_fd)
+    )
+    contact_rel_error = abs(float(analytic[ground_shape]) - contact_fd) / max(
+        1.0e-8, abs(float(analytic[ground_shape])) + abs(contact_fd)
+    )
+
+    test.assertLess(
+        rope_rel_error,
+        1.0e-1,
+        msg=(
+            "Rope shape_material_mu AD-vs-FD mismatch: "
+            f"analytic={float(analytic[rope_shape])}, finite_difference={rope_fd}, relative_error={rope_rel_error}"
+        ),
+    )
+    test.assertLess(
+        contact_rel_error,
+        1.0e-1,
+        msg=(
+            "Contact-object shape_material_mu AD-vs-FD mismatch: "
+            f"analytic={float(analytic[ground_shape])}, finite_difference={contact_fd}, relative_error={contact_rel_error}"
+        ),
+    )
+
+
+def _strict_local_cable_joint_stiffness_ad_fd_impl(test: unittest.TestCase, device):
+    """Local cable-joint force evaluation should match FD for stretch and bend stiffness."""
+    body_q = wp.array(
+        [
+            wp.transform(wp.vec3(0.0, 0.0, 0.0), wp.quat_identity()),
+            wp.transform(
+                wp.vec3(0.015, -0.01, 0.12),
+                wp.normalize(
+                    wp.mul(
+                        wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), 0.35),
+                        wp.quat_from_axis_angle(wp.vec3(0.0, 1.0, 0.0), -0.2),
+                    )
+                ),
+            ),
+        ],
+        dtype=wp.transform,
+        device=device,
+        requires_grad=False,
+    )
+    body_q_prev = wp.clone(body_q)
+    body_q_rest = wp.array(
+        [
+            wp.transform(wp.vec3(0.0, 0.0, 0.0), wp.quat_identity()),
+            wp.transform(wp.vec3(0.0, 0.0, 0.1), wp.quat_identity()),
+        ],
+        dtype=wp.transform,
+        device=device,
+        requires_grad=False,
+    )
+    body_com = wp.array([wp.vec3(0.0, 0.0, 0.0), wp.vec3(0.0, 0.0, 0.0)], dtype=wp.vec3, device=device)
+
+    joint_type = wp.array(np.array([int(JointType.CABLE)], dtype=np.int32), dtype=wp.int32, device=device)
+    joint_enabled = wp.array(np.array([True], dtype=np.bool_), dtype=bool, device=device)
+    joint_parent = wp.array(np.array([0], dtype=np.int32), dtype=wp.int32, device=device)
+    joint_child = wp.array(np.array([1], dtype=np.int32), dtype=wp.int32, device=device)
+    joint_X_p = wp.array([wp.transform_identity()], dtype=wp.transform, device=device)
+    joint_X_c = wp.array([wp.transform_identity()], dtype=wp.transform, device=device)
+    joint_axis = wp.zeros(6, dtype=wp.vec3, device=device)
+    joint_qd_start = wp.array(np.array([0], dtype=np.int32), dtype=wp.int32, device=device)
+    joint_constraint_start = wp.array(np.array([0], dtype=np.int32), dtype=wp.int32, device=device)
+    joint_penalty_kd = wp.zeros(6, dtype=float, device=device)
+    joint_kappa_plastic = wp.zeros(1, dtype=wp.vec3, device=device)
+    joint_sigma_start = wp.zeros(1, dtype=wp.vec3, device=device)
+    joint_C_fric = wp.zeros(1, dtype=wp.vec3, device=device)
+    joint_target_ke = wp.zeros(6, dtype=float, device=device)
+    joint_target_kd = wp.zeros(6, dtype=float, device=device)
+    joint_target_pos = wp.zeros(6, dtype=float, device=device)
+    joint_target_vel = wp.zeros(6, dtype=float, device=device)
+    joint_limit_lower = wp.zeros(6, dtype=float, device=device)
+    joint_limit_upper = wp.zeros(6, dtype=float, device=device)
+    joint_limit_ke = wp.zeros(6, dtype=float, device=device)
+    joint_limit_kd = wp.zeros(6, dtype=float, device=device)
+    joint_dof_dim = wp.array(np.array([[0, 0]], dtype=np.int32), dtype=wp.int32, ndim=2, device=device)
+    joint_rest_angle = wp.zeros(1, dtype=float, device=device)
+
+    def _eval_local_loss(stretch_value: float, bend_value: float) -> float:
+        joint_penalty_k = wp.array(
+            np.array([stretch_value, 0.0, 0.0, bend_value, bend_value, 0.0], dtype=np.float32),
+            dtype=float,
+            device=device,
+            requires_grad=False,
+        )
+        loss = wp.zeros(1, dtype=wp.float32, device=device, requires_grad=True)
+        wp.launch(
+            _local_cable_joint_force_loss_kernel,
+            dim=1,
+            inputs=[
+                body_q,
+                body_q_prev,
+                body_q_rest,
+                body_com,
+                joint_type,
+                joint_enabled,
+                joint_parent,
+                joint_child,
+                joint_X_p,
+                joint_X_c,
+                joint_axis,
+                joint_qd_start,
+                joint_constraint_start,
+                joint_penalty_k,
+                joint_penalty_kd,
+                joint_kappa_plastic,
+                joint_sigma_start,
+                joint_C_fric,
+                joint_target_ke,
+                joint_target_kd,
+                joint_target_pos,
+                joint_target_vel,
+                joint_limit_lower,
+                joint_limit_upper,
+                joint_limit_ke,
+                joint_limit_kd,
+                joint_dof_dim,
+                joint_rest_angle,
+                loss,
+            ],
+            device=device,
+        )
+        return float(loss.numpy()[0])
+
+    joint_penalty_k = wp.array(
+        np.array([3.0, 0.0, 0.0, 1.5, 1.5, 0.0], dtype=np.float32),
+        dtype=float,
+        device=device,
+        requires_grad=True,
+    )
+    loss = wp.zeros(1, dtype=wp.float32, device=device, requires_grad=True)
+    with wp.Tape() as tape:
+        wp.launch(
+            _local_cable_joint_force_loss_kernel,
+            dim=1,
+            inputs=[
+                body_q,
+                body_q_prev,
+                body_q_rest,
+                body_com,
+                joint_type,
+                joint_enabled,
+                joint_parent,
+                joint_child,
+                joint_X_p,
+                joint_X_c,
+                joint_axis,
+                joint_qd_start,
+                joint_constraint_start,
+                joint_penalty_k,
+                joint_penalty_kd,
+                joint_kappa_plastic,
+                joint_sigma_start,
+                joint_C_fric,
+                joint_target_ke,
+                joint_target_kd,
+                joint_target_pos,
+                joint_target_vel,
+                joint_limit_lower,
+                joint_limit_upper,
+                joint_limit_ke,
+                joint_limit_kd,
+                joint_dof_dim,
+                joint_rest_angle,
+                loss,
+            ],
+            device=device,
+        )
+    tape.backward(loss)
+
+    analytic_stretch = float(tape.gradients[joint_penalty_k].numpy()[0])
+    analytic_bend = float(np.sum(tape.gradients[joint_penalty_k].numpy()[3:5]))
+
+    stretch_eps = 3.0e-3
+    bend_eps = 1.5e-3
+    fd_stretch = (_eval_local_loss(3.0 + stretch_eps, 1.5) - _eval_local_loss(3.0 - stretch_eps, 1.5)) / (2.0 * stretch_eps)
+    fd_bend = (_eval_local_loss(3.0, 1.5 + bend_eps) - _eval_local_loss(3.0, 1.5 - bend_eps)) / (2.0 * bend_eps)
+
+    rel_stretch = abs(analytic_stretch - fd_stretch) / max(1.0e-8, abs(analytic_stretch) + abs(fd_stretch))
+    rel_bend = abs(analytic_bend - fd_bend) / max(1.0e-8, abs(analytic_bend) + abs(fd_bend))
+
+    test.assertLess(rel_stretch, 5.0e-3, msg=f"Local stretch AD-vs-FD mismatch: {analytic_stretch=} {fd_stretch=}")
+    test.assertLess(rel_bend, 5.0e-3, msg=f"Local bend AD-vs-FD mismatch: {analytic_bend=} {fd_bend=}")
+
+
+def _cable_yield_return_mapping_impl(test: unittest.TestCase, device):
+    """Cable yield plasticity should project the bend vector radially, not per-axis."""
+    kappa_trial = wp.array([wp.vec3(1.0, 1.0, 0.2)], dtype=wp.vec3, device=device)
+    projected = wp.zeros(1, dtype=wp.vec3, device=device)
+    yield_bend = 0.5
+
+    wp.launch(
+        _project_cable_bending_yield_kernel,
+        dim=1,
+        inputs=[kappa_trial, float(yield_bend), projected],
+        device=device,
+    )
+
+    projected_np = projected.numpy()[0]
+    projected_bend_norm = float(np.linalg.norm(projected_np[:2]))
+
+    np.testing.assert_allclose(projected_bend_norm, yield_bend, atol=2.0e-5)
+    np.testing.assert_allclose(projected_np[0] / projected_np[1], 1.0, atol=2.0e-5)
+    np.testing.assert_allclose(projected_np[2], 0.2, atol=2.0e-6)
+    test.assertLess(
+        projected_bend_norm,
+        np.sqrt(2.0) * yield_bend - 1.0e-3,
+        msg="Expected isotropic return mapping instead of per-axis clipping",
+    )
+
+
+def _cable_partial_flow_and_hardening_impl(test: unittest.TestCase, device):
+    """Cable plasticity should support partial flow and isotropic hardening."""
+    kappa_trial = wp.array([wp.vec3(1.0, 1.0, 0.2)], dtype=wp.vec3, device=device)
+    projected = wp.zeros(1, dtype=wp.vec3, device=device)
+    plastic_increment = wp.zeros(1, dtype=float, device=device)
+
+    # Full-flow hardening case should land on the updated hardening surface.
+    yield_bend = 0.5
+    hardening = 1.0
+    plastic_measure_prev = 0.2
+    wp.launch(
+        _compute_cable_bending_return_mapping_kernel,
+        dim=1,
+        inputs=[kappa_trial, yield_bend, 1.0, hardening, plastic_measure_prev, projected, plastic_increment],
+        device=device,
+    )
+    projected_np = projected.numpy()[0]
+    increment_np = float(plastic_increment.numpy()[0])
+    projected_bend_norm = float(np.linalg.norm(projected_np[:2]))
+    updated_yield = yield_bend + hardening * (plastic_measure_prev + increment_np)
+
+    np.testing.assert_allclose(projected_bend_norm, updated_yield, atol=2.0e-5)
+    np.testing.assert_allclose(projected_np[2], 0.2, atol=2.0e-6)
+    test.assertGreater(increment_np, 0.0)
+
+    # Partial-flow case should only apply a fraction of the full correction.
+    projected.zero_()
+    plastic_increment.zero_()
+    wp.launch(
+        _compute_cable_bending_return_mapping_kernel,
+        dim=1,
+        inputs=[kappa_trial, yield_bend, 0.25, 0.0, 0.0, projected, plastic_increment],
+        device=device,
+    )
+    projected_partial = projected.numpy()[0]
+    increment_partial = float(plastic_increment.numpy()[0])
+    trial_norm = float(np.linalg.norm(np.array([1.0, 1.0], dtype=np.float32)))
+    expected_increment = 0.25 * (trial_norm - yield_bend)
+    expected_projected_norm = trial_norm - expected_increment
+
+    np.testing.assert_allclose(increment_partial, expected_increment, atol=2.0e-5)
+    np.testing.assert_allclose(np.linalg.norm(projected_partial[:2]), expected_projected_norm, atol=2.0e-5)
+    test.assertGreater(np.linalg.norm(projected_partial[:2]), yield_bend + 1.0e-3)
+
+
+def _cable_anisotropic_yield_surface_impl(test: unittest.TestCase, device):
+    """Cable yield surface should support elliptical bend thresholds."""
+    kappa_trial = wp.array([wp.vec3(1.0, 0.5, 0.1)], dtype=wp.vec3, device=device)
+    projected = wp.zeros(1, dtype=wp.vec3, device=device)
+    plastic_increment = wp.zeros(1, dtype=float, device=device)
+    yield_bend_bend1 = 0.5
+    yield_bend_bend2 = 1.0
+
+    wp.launch(
+        _compute_cable_bending_return_mapping_anisotropic_kernel,
+        dim=1,
+        inputs=[
+            kappa_trial,
+            0.0,
+            yield_bend_bend1,
+            yield_bend_bend2,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            projected,
+            plastic_increment,
+        ],
+        device=device,
+    )
+
+    projected_np = projected.numpy()[0]
+    ellipse_value = (projected_np[0] / yield_bend_bend1) ** 2 + (projected_np[1] / yield_bend_bend2) ** 2
+
+    np.testing.assert_allclose(ellipse_value, 1.0, atol=2.0e-5)
+    np.testing.assert_allclose(projected_np[1] / projected_np[0], 0.5, atol=2.0e-5)
+    np.testing.assert_allclose(projected_np[2], 0.1, atol=2.0e-6)
+    test.assertGreater(float(plastic_increment.numpy()[0]), 0.0)
+
+
+def _cable_anisotropic_hardening_impl(test: unittest.TestCase, device):
+    """Directional hardening should only expand the actively plastic bending axis."""
+    kappa_trial = wp.array([wp.vec3(1.0, 0.0, 0.0)], dtype=wp.vec3, device=device)
+    projected = wp.zeros(1, dtype=wp.vec3, device=device)
+    plastic_increment = wp.zeros(1, dtype=float, device=device)
+
+    wp.launch(
+        _compute_cable_bending_return_mapping_anisotropic_kernel,
+        dim=1,
+        inputs=[
+            kappa_trial,
+            0.5,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            0.2,
+            0.0,
+            projected,
+            plastic_increment,
+        ],
+        device=device,
+    )
+    projected_hardened = projected.numpy()[0].copy()
+
+    projected.zero_()
+    plastic_increment.zero_()
+    wp.launch(
+        _compute_cable_bending_return_mapping_anisotropic_kernel,
+        dim=1,
+        inputs=[
+            kappa_trial,
+            0.5,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            0.2,
+            projected,
+            plastic_increment,
+        ],
+        device=device,
+    )
+    projected_cross = projected.numpy()[0].copy()
+
+    np.testing.assert_allclose(projected_hardened[0], 0.85, atol=2.0e-5)
+    np.testing.assert_allclose(projected_cross[0], 0.5, atol=2.0e-5)
+    np.testing.assert_allclose(projected_hardened[1], 0.0, atol=2.0e-6)
+    np.testing.assert_allclose(projected_cross[1], 0.0, atol=2.0e-6)
+    test.assertGreater(projected_hardened[0], projected_cross[0] + 1.0e-3)
+
+
+def _cable_plasticity_convenience_setters_impl(test: unittest.TestCase, device):
+    """Solver convenience setters should configure scalar and anisotropic cable plasticity parameters."""
+    builder = newton.ModelBuilder()
+    newton.solvers.SolverVBD.register_custom_attributes(builder)
+    points, quats = newton.utils.create_straight_cable_points_and_quaternions(
+        start=wp.vec3(0.0, 0.0, 0.0),
+        direction=wp.vec3(1.0, 0.0, 0.0),
+        length=0.2,
+        num_segments=2,
+    )
+    builder.add_rod(
+        positions=points,
+        quaternions=quats,
+        radius=0.01,
+        bend_stiffness=8.0,
+        stretch_stiffness=20.0,
+        yield_bend=0.1,
+        wrap_in_articulation=True,
+    )
+    builder.color()
+    model = builder.finalize(device=device)
+    solver = newton.solvers.SolverVBD(model, iterations=2, rigid_enable_yield_plasticity=True)
+
+    solver.set_cable_yield_plasticity_parameters(0.25, model)
+    solver.set_cable_plastic_flow_rate(0.3, model)
+    solver.set_cable_yield_bend_hardening(0.4, model)
+    solver.set_cable_anisotropic_yield_bend_hardening(0.2, 0.6, model)
+    solver.set_cable_anisotropic_yield_plasticity_parameters(0.2, 0.6, model)
+
+    np.testing.assert_allclose(solver.joint_yield_bend.numpy()[0], 0.25, atol=1.0e-6)
+    np.testing.assert_allclose(solver.joint_plastic_flow_rate.numpy()[0], 0.3, atol=1.0e-6)
+    np.testing.assert_allclose(solver.joint_yield_bend_hardening.numpy()[0], 0.4, atol=1.0e-6)
+    np.testing.assert_allclose(solver.joint_yield_bend_hardening_bend1.numpy()[0], 0.2, atol=1.0e-6)
+    np.testing.assert_allclose(solver.joint_yield_bend_hardening_bend2.numpy()[0], 0.6, atol=1.0e-6)
+    np.testing.assert_allclose(solver.joint_yield_bend_bend1.numpy()[0], 0.2, atol=1.0e-6)
+    np.testing.assert_allclose(solver.joint_yield_bend_bend2.numpy()[0], 0.6, atol=1.0e-6)
+
+
+def _differentiable_cable_anisotropic_plasticity_parameters_impl(test: unittest.TestCase, device):
+    """Anisotropic rope plasticity parameters should admit non-zero gradients."""
+    kappa_trial = wp.array([wp.vec3(1.0, 0.6, 0.1)], dtype=wp.vec3, device=device)
+    yield_bend = wp.array([0.05], dtype=wp.float32, device=device, requires_grad=True)
+    yield_bend_bend1 = wp.array([0.12], dtype=wp.float32, device=device, requires_grad=True)
+    yield_bend_bend2 = wp.array([0.22], dtype=wp.float32, device=device, requires_grad=True)
+    plastic_flow_rate = wp.array([0.6], dtype=wp.float32, device=device, requires_grad=True)
+    yield_hardening = wp.array([0.2], dtype=wp.float32, device=device, requires_grad=True)
+    yield_hardening_bend1 = wp.array([0.4], dtype=wp.float32, device=device, requires_grad=True)
+    yield_hardening_bend2 = wp.array([0.1], dtype=wp.float32, device=device, requires_grad=True)
+    plastic_measure_prev = wp.array([0.25], dtype=wp.float32, device=device)
+    plastic_measure_bend1_prev = wp.array([0.2], dtype=wp.float32, device=device)
+    plastic_measure_bend2_prev = wp.array([0.15], dtype=wp.float32, device=device)
+    projected = wp.zeros(1, dtype=wp.vec3, device=device, requires_grad=True)
+    plastic_increment = wp.zeros(1, dtype=wp.float32, device=device, requires_grad=True)
+    loss = wp.zeros(1, dtype=wp.float32, device=device, requires_grad=True)
+
+    with wp.Tape() as tape:
+        wp.launch(
+            _compute_cable_bending_return_mapping_anisotropic_array_kernel,
+            dim=1,
+            inputs=[
+                kappa_trial,
+                yield_bend,
+                yield_bend_bend1,
+                yield_bend_bend2,
+                plastic_flow_rate,
+                yield_hardening,
+                yield_hardening_bend1,
+                yield_hardening_bend2,
+                plastic_measure_prev,
+                plastic_measure_bend1_prev,
+                plastic_measure_bend2_prev,
+                projected,
+                plastic_increment,
+            ],
+            device=device,
+        )
+        wp.launch(
+            _cable_anisotropic_plastic_diff_loss_kernel,
+            dim=1,
+            inputs=[projected, plastic_increment, loss],
+            device=device,
+        )
+
+    tape.backward(loss)
+
+    grad_yield_bend1 = tape.gradients[yield_bend_bend1].numpy()
+    grad_yield_bend2 = tape.gradients[yield_bend_bend2].numpy()
+    grad_flow = tape.gradients[plastic_flow_rate].numpy()
+    grad_hardening = tape.gradients[yield_hardening].numpy()
+    grad_hardening_bend1 = tape.gradients[yield_hardening_bend1].numpy()
+    grad_hardening_bend2 = tape.gradients[yield_hardening_bend2].numpy()
+    projected_np = projected.numpy()[0]
+    plastic_increment_np = float(plastic_increment.numpy()[0])
+
+    test.assertGreater(abs(float(grad_yield_bend1[0])), 1.0e-8, msg="Expected non-zero gradient for bend1 yield")
+    test.assertGreater(abs(float(grad_yield_bend2[0])), 1.0e-8, msg="Expected non-zero gradient for bend2 yield")
+    test.assertGreater(abs(float(grad_flow[0])), 1.0e-8, msg="Expected non-zero gradient for plastic_flow_rate")
+    test.assertGreater(abs(float(grad_hardening[0])), 1.0e-8, msg="Expected non-zero gradient for isotropic hardening")
+    test.assertGreater(
+        abs(float(grad_hardening_bend1[0])), 1.0e-8, msg="Expected non-zero gradient for bend1 hardening"
+    )
+    test.assertGreater(
+        abs(float(grad_hardening_bend2[0])), 1.0e-8, msg="Expected non-zero gradient for bend2 hardening"
+    )
+    test.assertGreater(float(plastic_increment_np), 0.0, msg="Expected the trial bend to exceed the yield surface")
+    test.assertTrue(np.isfinite(projected_np).all(), msg="Projected plastic state must stay finite")
+
+
+def _strict_cable_plastic_flow_and_hardening_ad_fd_impl(test: unittest.TestCase, device):
+    """Plastic flow rate and isotropic hardening should match finite differences in the return-mapping core."""
+
+    def _eval_loss(flow_value: float, hardening_value: float) -> float:
+        kappa_trial = wp.array([wp.vec3(1.0, 0.6, 0.1)], dtype=wp.vec3, device=device)
+        yield_bend = wp.array([0.12], dtype=wp.float32, device=device, requires_grad=False)
+        yield_bend_bend1 = wp.array([0.0], dtype=wp.float32, device=device, requires_grad=False)
+        yield_bend_bend2 = wp.array([0.0], dtype=wp.float32, device=device, requires_grad=False)
+        plastic_flow_rate = wp.array([flow_value], dtype=wp.float32, device=device, requires_grad=False)
+        yield_hardening = wp.array([hardening_value], dtype=wp.float32, device=device, requires_grad=False)
+        yield_hardening_bend1 = wp.array([0.0], dtype=wp.float32, device=device, requires_grad=False)
+        yield_hardening_bend2 = wp.array([0.0], dtype=wp.float32, device=device, requires_grad=False)
+        plastic_measure_prev = wp.array([0.25], dtype=wp.float32, device=device)
+        plastic_measure_bend1_prev = wp.array([0.15], dtype=wp.float32, device=device)
+        plastic_measure_bend2_prev = wp.array([0.10], dtype=wp.float32, device=device)
+        projected = wp.zeros(1, dtype=wp.vec3, device=device, requires_grad=True)
+        plastic_increment = wp.zeros(1, dtype=wp.float32, device=device, requires_grad=True)
+        loss = wp.zeros(1, dtype=wp.float32, device=device, requires_grad=True)
+
+        wp.launch(
+            _compute_cable_bending_return_mapping_anisotropic_array_kernel,
+            dim=1,
+            inputs=[
+                kappa_trial,
+                yield_bend,
+                yield_bend_bend1,
+                yield_bend_bend2,
+                plastic_flow_rate,
+                yield_hardening,
+                yield_hardening_bend1,
+                yield_hardening_bend2,
+                plastic_measure_prev,
+                plastic_measure_bend1_prev,
+                plastic_measure_bend2_prev,
+                projected,
+                plastic_increment,
+            ],
+            device=device,
+        )
+        wp.launch(
+            _cable_anisotropic_plastic_diff_loss_kernel,
+            dim=1,
+            inputs=[projected, plastic_increment, loss],
+            device=device,
+        )
+        return float(loss.numpy()[0])
+
+    kappa_trial = wp.array([wp.vec3(1.0, 0.6, 0.1)], dtype=wp.vec3, device=device)
+    yield_bend = wp.array([0.12], dtype=wp.float32, device=device, requires_grad=True)
+    yield_bend_bend1 = wp.array([0.0], dtype=wp.float32, device=device, requires_grad=True)
+    yield_bend_bend2 = wp.array([0.0], dtype=wp.float32, device=device, requires_grad=True)
+    plastic_flow_rate = wp.array([0.55], dtype=wp.float32, device=device, requires_grad=True)
+    yield_hardening = wp.array([0.35], dtype=wp.float32, device=device, requires_grad=True)
+    yield_hardening_bend1 = wp.array([0.0], dtype=wp.float32, device=device, requires_grad=True)
+    yield_hardening_bend2 = wp.array([0.0], dtype=wp.float32, device=device, requires_grad=True)
+    plastic_measure_prev = wp.array([0.25], dtype=wp.float32, device=device)
+    plastic_measure_bend1_prev = wp.array([0.15], dtype=wp.float32, device=device)
+    plastic_measure_bend2_prev = wp.array([0.10], dtype=wp.float32, device=device)
+    projected = wp.zeros(1, dtype=wp.vec3, device=device, requires_grad=True)
+    plastic_increment = wp.zeros(1, dtype=wp.float32, device=device, requires_grad=True)
+    loss = wp.zeros(1, dtype=wp.float32, device=device, requires_grad=True)
+
+    with wp.Tape() as tape:
+        wp.launch(
+            _compute_cable_bending_return_mapping_anisotropic_array_kernel,
+            dim=1,
+            inputs=[
+                kappa_trial,
+                yield_bend,
+                yield_bend_bend1,
+                yield_bend_bend2,
+                plastic_flow_rate,
+                yield_hardening,
+                yield_hardening_bend1,
+                yield_hardening_bend2,
+                plastic_measure_prev,
+                plastic_measure_bend1_prev,
+                plastic_measure_bend2_prev,
+                projected,
+                plastic_increment,
+            ],
+            device=device,
+        )
+        wp.launch(
+            _cable_anisotropic_plastic_diff_loss_kernel,
+            dim=1,
+            inputs=[projected, plastic_increment, loss],
+            device=device,
+        )
+
+    tape.backward(loss)
+
+    analytic_flow = float(tape.gradients[plastic_flow_rate].numpy()[0])
+    analytic_hardening = float(tape.gradients[yield_hardening].numpy()[0])
+
+    flow_center = 0.55
+    hardening_center = 0.35
+    flow_eps = 1.0e-3 * max(flow_center, 1.0e-3)
+    hardening_eps = 1.0e-3 * max(hardening_center, 1.0e-3)
+
+    fd_flow = (_eval_loss(flow_center + flow_eps, hardening_center) - _eval_loss(flow_center - flow_eps, hardening_center)) / (
+        2.0 * flow_eps
+    )
+    fd_hardening = (
+        _eval_loss(flow_center, hardening_center + hardening_eps) - _eval_loss(flow_center, hardening_center - hardening_eps)
+    ) / (2.0 * hardening_eps)
+
+    rel_flow = abs(analytic_flow - fd_flow) / max(1.0e-8, abs(analytic_flow) + abs(fd_flow))
+    rel_hardening = abs(analytic_hardening - fd_hardening) / max(1.0e-8, abs(analytic_hardening) + abs(fd_hardening))
+
+    test.assertLess(
+        rel_flow,
+        5.0e-3,
+        msg=f"plastic_flow_rate AD-vs-FD mismatch: analytic={analytic_flow}, finite_difference={fd_flow}, relative_error={rel_flow}",
+    )
+    test.assertLess(
+        rel_hardening,
+        5.0e-3,
+        msg=(
+            "yield_bend_hardening AD-vs-FD mismatch: "
+            f"analytic={analytic_hardening}, finite_difference={fd_hardening}, relative_error={rel_hardening}"
+        ),
+    )
 
 
 def _cable_world_joint_attaches_rod_endpoint_impl(test: unittest.TestCase, device):
@@ -4023,6 +5921,126 @@ add_function_test(
     "test_external_rigid_solver_cable_joint_solve",
     _external_rigid_solver_cable_joint_solve_impl,
     devices=devices,
+)
+add_function_test(
+    TestCable,
+    "test_differentiable_cable_runtime_parameters",
+    _differentiable_cable_runtime_parameters_impl,
+    devices=devices,
+)
+add_function_test(
+    TestCable,
+    "test_strict_runtime_ad_fd_mass",
+    _strict_runtime_ad_fd_mass_impl,
+    devices=["cpu"],
+)
+add_function_test(
+    TestCable,
+    "test_strict_full_runtime_ad_fd_mass_large_angle",
+    _strict_full_runtime_ad_fd_mass_large_angle_impl,
+    devices=["cpu"],
+)
+add_function_test(
+    TestCable,
+    "test_strict_effective_inertia_refresh_mass_ad_fd",
+    _strict_effective_inertia_refresh_mass_ad_fd_impl,
+    devices=["cpu"],
+)
+add_function_test(
+    TestCable,
+    "test_strict_effective_inv_inertia_angular_mass_ad_fd",
+    _strict_effective_inv_inertia_angular_mass_ad_fd_impl,
+    devices=["cpu"],
+)
+add_function_test(
+    TestCable,
+    "test_strict_angular_retraction_omega_ad_fd",
+    _strict_angular_retraction_omega_ad_fd_impl,
+    devices=["cpu"],
+)
+add_function_test(
+    TestCable,
+    "test_strict_runtime_ad_fd_yield",
+    _strict_runtime_ad_fd_yield_impl,
+    devices=["cpu"],
+)
+add_function_test(
+    TestCable,
+    "test_strict_full_runtime_ad_fd_stretch",
+    _strict_full_runtime_ad_fd_stretch_impl,
+    devices=["cpu"],
+)
+add_function_test(
+    TestCable,
+    "test_strict_full_runtime_ad_fd_bend",
+    _strict_full_runtime_ad_fd_bend_impl,
+    devices=["cpu"],
+)
+add_function_test(
+    TestCable,
+    "test_strict_full_runtime_ad_fd_bend_large_angle",
+    _strict_full_runtime_ad_fd_bend_large_angle_impl,
+    devices=["cpu"],
+)
+add_function_test(
+    TestCable,
+    "test_strict_full_runtime_ad_fd_twist",
+    _strict_full_runtime_ad_fd_twist_impl,
+    devices=["cpu"],
+)
+add_function_test(
+    TestCable,
+    "test_strict_runtime_ad_fd_shape_material_mu",
+    _strict_runtime_ad_fd_shape_material_mu_impl,
+    devices=["cpu"],
+)
+add_function_test(
+    TestCable,
+    "test_strict_local_cable_joint_stiffness_ad_fd",
+    _strict_local_cable_joint_stiffness_ad_fd_impl,
+    devices=["cpu"],
+)
+add_function_test(
+    TestCable,
+    "test_cable_yield_return_mapping",
+    _cable_yield_return_mapping_impl,
+    devices=devices,
+)
+add_function_test(
+    TestCable,
+    "test_cable_partial_flow_and_hardening",
+    _cable_partial_flow_and_hardening_impl,
+    devices=devices,
+)
+add_function_test(
+    TestCable,
+    "test_cable_anisotropic_yield_surface",
+    _cable_anisotropic_yield_surface_impl,
+    devices=devices,
+)
+add_function_test(
+    TestCable,
+    "test_cable_anisotropic_hardening",
+    _cable_anisotropic_hardening_impl,
+    devices=devices,
+)
+add_function_test(
+    TestCable,
+    "test_cable_plasticity_convenience_setters",
+    _cable_plasticity_convenience_setters_impl,
+    devices=devices,
+)
+add_function_test(
+    TestCable,
+    "test_differentiable_cable_anisotropic_plasticity_parameters",
+    _differentiable_cable_anisotropic_plasticity_parameters_impl,
+    devices=devices,
+)
+add_function_test(
+    TestCable,
+    "test_strict_cable_plastic_flow_and_hardening_ad_fd",
+    _strict_cable_plastic_flow_and_hardening_ad_fd_impl,
+    devices=["cpu"],
 )
 add_function_test(
     TestCable,

@@ -22,6 +22,7 @@ import warp as wp
 
 from ...core.types import override
 from ...sim import (
+    BodyFlags,
     Contacts,
     Control,
     JointType,
@@ -74,14 +75,25 @@ from .rigid_vbd_kernels import (
     build_body_body_contact_lists,  # Body-body (rigid-rigid) contact adjacency
     build_body_particle_contact_lists,  # Body-particle (rigid-particle) soft-contact adjacency
     compute_cable_dahl_parameters,  # Cable bending plasticity
+    combine_rigid_body_transforms_dense_differentiable,
     compute_joint_drive_torque,  # Per-DOF drive/limit effort estimation
     compute_rigid_contact_forces,
     copy_rigid_body_transforms_back,
+    copy_rigid_body_transforms_back_differentiable,
+    copy_rigid_body_transforms_dense_differentiable,
     # Pre-iteration kernels (rigid AVBD)
     forward_step_rigid_bodies,
+    forward_step_rigid_bodies_differentiable,
+    apply_rigid_body_differentiable_updates,
+    compute_rigid_body_differentiable_increments,
+    compute_rigid_body_differentiable_wrenches_dense_color,
+    compute_rigid_body_differentiable_updates_dense_color,
     solve_rigid_body,
+    solve_rigid_body_differentiable,
+    solve_rigid_body_differentiable_dense_color,
     # Post-iteration kernels
     update_body_velocity,
+    update_cable_yield_state,
     update_cable_dahl_state,
     update_duals_body_body_contacts,  # Body-body (rigid-rigid) contacts (AVBD penalty update)
     update_duals_body_particle_contacts,  # Body-particle soft contacts (AVBD penalty update)
@@ -90,6 +102,8 @@ from .rigid_vbd_kernels import (
     warmstart_body_particle_contacts,  # Body-particle soft contacts (penalty warmstart)
     warmstart_joints,  # Cable joints (stretch/shear/bend/twist)
     # Utility kernels
+    copy_float_array_kernel,
+    copy_vec3_array_kernel,
     set_joint_kappa_plastic_kernel,  # Set plastic curvature for a joint
 )
 from .tri_mesh_collision import (
@@ -130,6 +144,244 @@ def _copy_kinematic_body_state(
         body_q_dst[i] = body_q_src[i]
         body_qd_dst[i] = body_qd_src[i]
 
+
+@wp.kernel
+def _update_effective_inv_mass_inertia_from_body_mass(
+    body_flags: wp.array(dtype=int),
+    body_mass: wp.array(dtype=float),
+    body_mass_reference: wp.array(dtype=float),
+    body_inertia_reference: wp.array(dtype=wp.mat33),
+    body_inv_inertia_reference: wp.array(dtype=wp.mat33),
+    eff_inv_mass: wp.array(dtype=float),
+    eff_inertia: wp.array(dtype=wp.mat33),
+    eff_inv_inertia: wp.array(dtype=wp.mat33),
+):
+    """Refresh effective mass and inertia from differentiable body masses.
+
+    Assumes rigid-body geometry stays fixed so inertia scales linearly with mass.
+    """
+    i = wp.tid()
+    if (body_flags[i] & BodyFlags.KINEMATIC) != 0:
+        eff_inv_mass[i] = 0.0
+        eff_inertia[i] = body_inertia_reference[i]
+        eff_inv_inertia[i] = wp.mat33(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        return
+
+    mass = body_mass[i]
+    ref_mass = body_mass_reference[i]
+    mass_ratio = 1.0
+    inv_mass_ratio = 1.0
+    if ref_mass > 0.0 and mass > 0.0:
+        mass_ratio = mass / ref_mass
+        inv_mass_ratio = ref_mass / mass
+
+    eff_inertia[i] = body_inertia_reference[i] * mass_ratio
+    if mass > 0.0:
+        eff_inv_mass[i] = 1.0 / mass
+        eff_inv_inertia[i] = body_inv_inertia_reference[i] * inv_mass_ratio
+    else:
+        eff_inv_mass[i] = 0.0
+        eff_inertia[i] = wp.mat33(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        eff_inv_inertia[i] = wp.mat33(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+
+
+@wp.kernel
+def _refresh_joint_penalty_parameters(
+    joint_type: wp.array(dtype=int),
+    joint_qd_start: wp.array(dtype=int),
+    joint_dof_dim: wp.array(dtype=int, ndim=2),
+    joint_constraint_start: wp.array(dtype=int),
+    joint_target_ke: wp.array(dtype=float),
+    joint_target_kd: wp.array(dtype=float),
+    joint_limit_ke: wp.array(dtype=float),
+    k_start_joint_linear: float,
+    k_start_joint_angular: float,
+    rigid_joint_linear_ke: float,
+    rigid_joint_angular_ke: float,
+    rigid_joint_linear_kd: float,
+    rigid_joint_angular_kd: float,
+    joint_penalty_k: wp.array(dtype=float),
+    joint_penalty_k_min: wp.array(dtype=float),
+    joint_penalty_k_max: wp.array(dtype=float),
+    joint_penalty_kd: wp.array(dtype=float),
+    reset_penalty_to_cap: int,
+):
+    """Refresh solver-owned joint penalty bounds from current model parameters."""
+    j = wp.tid()
+    jt = joint_type[j]
+
+    stretch_k = wp.max(k_start_joint_linear, 0.0)
+    bend_k = wp.max(k_start_joint_angular, 0.0)
+
+    if jt == JointType.CABLE:
+        c0 = joint_constraint_start[j]
+        dof0 = joint_qd_start[j]
+        for i in range(6):
+            slot = c0 + i
+            cap = wp.max(joint_target_ke[dof0 + i], 0.0)
+            floor = stretch_k if i < 3 else bend_k
+            k_min = wp.min(floor, cap)
+            joint_penalty_k_min[slot] = k_min
+            joint_penalty_k_max[slot] = cap
+            joint_penalty_kd[slot] = joint_target_kd[dof0 + i]
+            if reset_penalty_to_cap != 0:
+                joint_penalty_k[slot] = cap
+            else:
+                joint_penalty_k[slot] = wp.clamp(joint_penalty_k[slot], k_min, cap)
+        return
+
+    c0 = joint_constraint_start[j]
+
+    if jt == JointType.BALL:
+        cap = rigid_joint_linear_ke
+        k_min = wp.min(stretch_k, cap)
+        joint_penalty_k_min[c0] = k_min
+        joint_penalty_k_max[c0] = cap
+        joint_penalty_kd[c0] = rigid_joint_linear_kd
+        if reset_penalty_to_cap != 0:
+            joint_penalty_k[c0] = cap
+        else:
+            joint_penalty_k[c0] = wp.clamp(joint_penalty_k[c0], k_min, cap)
+        return
+
+    if jt == JointType.FIXED:
+        cap_lin = rigid_joint_linear_ke
+        k_min_lin = wp.min(stretch_k, cap_lin)
+        joint_penalty_k_min[c0 + 0] = k_min_lin
+        joint_penalty_k_max[c0 + 0] = cap_lin
+        joint_penalty_kd[c0 + 0] = rigid_joint_linear_kd
+        if reset_penalty_to_cap != 0:
+            joint_penalty_k[c0 + 0] = cap_lin
+        else:
+            joint_penalty_k[c0 + 0] = wp.clamp(joint_penalty_k[c0 + 0], k_min_lin, cap_lin)
+
+        cap_ang = rigid_joint_angular_ke
+        k_min_ang = wp.min(bend_k, cap_ang)
+        joint_penalty_k_min[c0 + 1] = k_min_ang
+        joint_penalty_k_max[c0 + 1] = cap_ang
+        joint_penalty_kd[c0 + 1] = rigid_joint_angular_kd
+        if reset_penalty_to_cap != 0:
+            joint_penalty_k[c0 + 1] = cap_ang
+        else:
+            joint_penalty_k[c0 + 1] = wp.clamp(joint_penalty_k[c0 + 1], k_min_ang, cap_ang)
+        return
+
+    if jt == JointType.REVOLUTE:
+        cap_lin = rigid_joint_linear_ke
+        k_min_lin = wp.min(stretch_k, cap_lin)
+        joint_penalty_k_min[c0 + 0] = k_min_lin
+        joint_penalty_k_max[c0 + 0] = cap_lin
+        joint_penalty_kd[c0 + 0] = rigid_joint_linear_kd
+        if reset_penalty_to_cap != 0:
+            joint_penalty_k[c0 + 0] = cap_lin
+        else:
+            joint_penalty_k[c0 + 0] = wp.clamp(joint_penalty_k[c0 + 0], k_min_lin, cap_lin)
+
+        cap_ang = rigid_joint_angular_ke
+        k_min_ang = wp.min(bend_k, cap_ang)
+        joint_penalty_k_min[c0 + 1] = k_min_ang
+        joint_penalty_k_max[c0 + 1] = cap_ang
+        joint_penalty_kd[c0 + 1] = rigid_joint_angular_kd
+        if reset_penalty_to_cap != 0:
+            joint_penalty_k[c0 + 1] = cap_ang
+        else:
+            joint_penalty_k[c0 + 1] = wp.clamp(joint_penalty_k[c0 + 1], k_min_ang, cap_ang)
+
+        dof0 = joint_qd_start[j]
+        cap_dl = wp.max(wp.max(joint_target_ke[dof0], 0.0), wp.max(joint_limit_ke[dof0], 0.0))
+        k_min_dl = wp.min(bend_k, cap_dl)
+        joint_penalty_k_min[c0 + 2] = k_min_dl
+        joint_penalty_k_max[c0 + 2] = cap_dl
+        joint_penalty_kd[c0 + 2] = 0.0
+        if reset_penalty_to_cap != 0:
+            joint_penalty_k[c0 + 2] = cap_dl
+        else:
+            joint_penalty_k[c0 + 2] = wp.clamp(joint_penalty_k[c0 + 2], k_min_dl, cap_dl)
+        return
+
+    if jt == JointType.PRISMATIC:
+        cap_lin = rigid_joint_linear_ke
+        k_min_lin = wp.min(stretch_k, cap_lin)
+        joint_penalty_k_min[c0 + 0] = k_min_lin
+        joint_penalty_k_max[c0 + 0] = cap_lin
+        joint_penalty_kd[c0 + 0] = rigid_joint_linear_kd
+        if reset_penalty_to_cap != 0:
+            joint_penalty_k[c0 + 0] = cap_lin
+        else:
+            joint_penalty_k[c0 + 0] = wp.clamp(joint_penalty_k[c0 + 0], k_min_lin, cap_lin)
+
+        cap_ang = rigid_joint_angular_ke
+        k_min_ang = wp.min(bend_k, cap_ang)
+        joint_penalty_k_min[c0 + 1] = k_min_ang
+        joint_penalty_k_max[c0 + 1] = cap_ang
+        joint_penalty_kd[c0 + 1] = rigid_joint_angular_kd
+        if reset_penalty_to_cap != 0:
+            joint_penalty_k[c0 + 1] = cap_ang
+        else:
+            joint_penalty_k[c0 + 1] = wp.clamp(joint_penalty_k[c0 + 1], k_min_ang, cap_ang)
+
+        dof0 = joint_qd_start[j]
+        cap_dl = wp.max(wp.max(joint_target_ke[dof0], 0.0), wp.max(joint_limit_ke[dof0], 0.0))
+        k_min_dl = wp.min(stretch_k, cap_dl)
+        joint_penalty_k_min[c0 + 2] = k_min_dl
+        joint_penalty_k_max[c0 + 2] = cap_dl
+        joint_penalty_kd[c0 + 2] = 0.0
+        if reset_penalty_to_cap != 0:
+            joint_penalty_k[c0 + 2] = cap_dl
+        else:
+            joint_penalty_k[c0 + 2] = wp.clamp(joint_penalty_k[c0 + 2], k_min_dl, cap_dl)
+        return
+
+    if jt == JointType.D6:
+        lc = joint_dof_dim[j, 0]
+        ac = joint_dof_dim[j, 1]
+        dof0 = joint_qd_start[j]
+
+        cap_lin = rigid_joint_linear_ke
+        k_min_lin = wp.min(stretch_k, cap_lin)
+        joint_penalty_k_min[c0 + 0] = k_min_lin
+        joint_penalty_k_max[c0 + 0] = cap_lin
+        joint_penalty_kd[c0 + 0] = rigid_joint_linear_kd
+        if reset_penalty_to_cap != 0:
+            joint_penalty_k[c0 + 0] = cap_lin
+        else:
+            joint_penalty_k[c0 + 0] = wp.clamp(joint_penalty_k[c0 + 0], k_min_lin, cap_lin)
+
+        cap_ang = rigid_joint_angular_ke
+        k_min_ang = wp.min(bend_k, cap_ang)
+        joint_penalty_k_min[c0 + 1] = k_min_ang
+        joint_penalty_k_max[c0 + 1] = cap_ang
+        joint_penalty_kd[c0 + 1] = rigid_joint_angular_kd
+        if reset_penalty_to_cap != 0:
+            joint_penalty_k[c0 + 1] = cap_ang
+        else:
+            joint_penalty_k[c0 + 1] = wp.clamp(joint_penalty_k[c0 + 1], k_min_ang, cap_ang)
+
+        for li in range(lc):
+            dof_idx = dof0 + li
+            slot = c0 + 2 + li
+            cap_dl = wp.max(wp.max(joint_target_ke[dof_idx], 0.0), wp.max(joint_limit_ke[dof_idx], 0.0))
+            k_min_dl = wp.min(stretch_k, cap_dl)
+            joint_penalty_k_min[slot] = k_min_dl
+            joint_penalty_k_max[slot] = cap_dl
+            joint_penalty_kd[slot] = 0.0
+            if reset_penalty_to_cap != 0:
+                joint_penalty_k[slot] = cap_dl
+            else:
+                joint_penalty_k[slot] = wp.clamp(joint_penalty_k[slot], k_min_dl, cap_dl)
+
+        for ai in range(ac):
+            dof_idx = dof0 + lc + ai
+            slot = c0 + 2 + lc + ai
+            cap_dl = wp.max(wp.max(joint_target_ke[dof_idx], 0.0), wp.max(joint_limit_ke[dof_idx], 0.0))
+            k_min_dl = wp.min(bend_k, cap_dl)
+            joint_penalty_k_min[slot] = k_min_dl
+            joint_penalty_k_max[slot] = cap_dl
+            joint_penalty_kd[slot] = 0.0
+            if reset_penalty_to_cap != 0:
+                joint_penalty_k[slot] = cap_dl
+            else:
+                joint_penalty_k[slot] = wp.clamp(joint_penalty_k[slot], k_min_dl, cap_dl)
 
 class SolverVBD(SolverBase):
     """An implicit solver using Vertex Block Descent (VBD) for particles and Augmented VBD (AVBD) for rigid bodies.
@@ -515,6 +767,7 @@ class SolverVBD(SolverBase):
         self.enable_yield_plasticity = False
         self.external_rigid_solver_enable_cable_joint_solve = False
         self._enable_internal_rigid_solve = not self.integrate_with_external_rigid_solver
+        self._differentiable_runtime_parameter_mode = bool(model.requires_grad)
 
         # AVBD penalty parameters
         self.avbd_beta = rigid_avbd_beta
@@ -522,6 +775,8 @@ class SolverVBD(SolverBase):
 
         # Common initial penalty seed / lower bound for body contacts (clamped to non-negative)
         self.k_start_body_contact = max(0.0, rigid_contact_k_start)
+        self.rigid_joint_linear_k_start = max(0.0, rigid_joint_linear_k_start)
+        self.rigid_joint_angular_k_start = max(0.0, rigid_joint_angular_k_start)
 
         # Joint constraint caps and damping for non-cable joints (constraint enforcement, not drives)
         self.rigid_joint_linear_ke = max(0.0, rigid_joint_linear_ke)
@@ -539,7 +794,28 @@ class SolverVBD(SolverBase):
             # Initialize to the current poses for the first step to avoid spurious finite-difference
             # velocities/friction impulses.
             self.body_q_prev = wp.clone(self.body_q_joint_rest).to(self.device)
-            self.body_inertia_q = wp.zeros_like(model.body_q, device=self.device)  # inertial target poses for AVBD
+            self.body_inertia_q = wp.zeros_like(
+                model.body_q, device=self.device, requires_grad=model.requires_grad
+            )  # inertial target poses for AVBD
+            self.body_q_forward = wp.zeros_like(model.body_q, device=self.device, requires_grad=model.requires_grad)
+            self.body_linear_delta = wp.zeros(
+                self.model.body_count, dtype=wp.vec3, device=self.device, requires_grad=model.requires_grad
+            )
+            self.body_angular_delta = wp.zeros(
+                self.model.body_count, dtype=wp.vec3, device=self.device, requires_grad=model.requires_grad
+            )
+            self.body_force_total = wp.zeros(
+                self.model.body_count, dtype=wp.vec3, device=self.device, requires_grad=model.requires_grad
+            )
+            self.body_torque_total = wp.zeros(
+                self.model.body_count, dtype=wp.vec3, device=self.device, requires_grad=model.requires_grad
+            )
+            self.body_q_tmp = wp.zeros_like(model.body_q, device=self.device, requires_grad=model.requires_grad)
+            self.body_q_final = wp.zeros_like(model.body_q, device=self.device, requires_grad=model.requires_grad)
+            self.body_mass_reference = wp.clone(model.body_mass).to(self.device)
+            self.body_inertia_reference = wp.clone(model.body_inertia).to(self.device)
+            self.body_inv_inertia_reference = wp.clone(model.body_inv_inertia).to(self.device)
+            self.body_inertia_effective = wp.empty_like(model.body_inertia, requires_grad=model.requires_grad)
 
         # Kinematic body support: create effective inv_mass / inv_inertia arrays
         # with kinematic bodies zeroed out.
@@ -561,13 +837,23 @@ class SolverVBD(SolverBase):
             self.rigid_adjacency = self._compute_rigid_force_element_adjacency(model).to(self.device)
 
             # Force accumulation arrays
-            self.body_torques = wp.zeros(self.model.body_count, dtype=wp.vec3, device=self.device)
-            self.body_forces = wp.zeros(self.model.body_count, dtype=wp.vec3, device=self.device)
+            self.body_torques = wp.zeros(
+                self.model.body_count, dtype=wp.vec3, device=self.device, requires_grad=model.requires_grad
+            )
+            self.body_forces = wp.zeros(
+                self.model.body_count, dtype=wp.vec3, device=self.device, requires_grad=model.requires_grad
+            )
 
             # Hessian blocks (6x6 block structure: angular-angular, angular-linear, linear-linear)
-            self.body_hessian_aa = wp.zeros(self.model.body_count, dtype=wp.mat33, device=self.device)
-            self.body_hessian_al = wp.zeros(self.model.body_count, dtype=wp.mat33, device=self.device)
-            self.body_hessian_ll = wp.zeros(self.model.body_count, dtype=wp.mat33, device=self.device)
+            self.body_hessian_aa = wp.zeros(
+                self.model.body_count, dtype=wp.mat33, device=self.device, requires_grad=model.requires_grad
+            )
+            self.body_hessian_al = wp.zeros(
+                self.model.body_count, dtype=wp.mat33, device=self.device, requires_grad=model.requires_grad
+            )
+            self.body_hessian_ll = wp.zeros(
+                self.model.body_count, dtype=wp.mat33, device=self.device, requires_grad=model.requires_grad
+            )
 
             # Per-body contact lists
             # Body-body (rigid-rigid) contact adjacency (CSR-like: per-body counts and flat index array)
@@ -589,7 +875,9 @@ class SolverVBD(SolverBase):
             # AVBD constraint penalties
             # Joint constraint layout + penalties (solver constraint scalars)
             self._init_joint_constraint_layout()
-            self.joint_penalty_k = self._init_joint_penalty_k(rigid_joint_linear_k_start, rigid_joint_angular_k_start)
+            self.joint_penalty_k = self._init_joint_penalty_k(
+                self.rigid_joint_linear_k_start, self.rigid_joint_angular_k_start
+            )
             self.joint_rest_angle = self._init_joint_rest_angle()
 
             # Contact penalties (adaptive penalties for body-body contacts)
@@ -605,19 +893,35 @@ class SolverVBD(SolverBase):
                 )
 
                 # Pre-computed averaged body-body contact material properties (computed once per step in warmstart)
-                self.body_body_contact_material_ke = wp.zeros(max_contacts, dtype=float, device=self.device)
-                self.body_body_contact_material_kd = wp.zeros(max_contacts, dtype=float, device=self.device)
-                self.body_body_contact_material_mu = wp.zeros(max_contacts, dtype=float, device=self.device)
+                self.body_body_contact_material_ke = wp.zeros(
+                    max_contacts, dtype=float, device=self.device, requires_grad=model.requires_grad
+                )
+                self.body_body_contact_material_kd = wp.zeros(
+                    max_contacts, dtype=float, device=self.device, requires_grad=model.requires_grad
+                )
+                self.body_body_contact_material_mu = wp.zeros(
+                    max_contacts, dtype=float, device=self.device, requires_grad=model.requires_grad
+                )
 
             # Dahl friction model (cable bending plasticity)
             # State variables for Dahl hysteresis (persistent across timesteps)
-            self.joint_sigma_prev = wp.zeros(model.joint_count, dtype=wp.vec3, device=self.device)
-            self.joint_kappa_prev = wp.zeros(model.joint_count, dtype=wp.vec3, device=self.device)
-            self.joint_dkappa_prev = wp.zeros(model.joint_count, dtype=wp.vec3, device=self.device)
+            self.joint_sigma_prev = wp.zeros(
+                model.joint_count, dtype=wp.vec3, device=self.device, requires_grad=model.requires_grad
+            )
+            self.joint_kappa_prev = wp.zeros(
+                model.joint_count, dtype=wp.vec3, device=self.device, requires_grad=model.requires_grad
+            )
+            self.joint_dkappa_prev = wp.zeros(
+                model.joint_count, dtype=wp.vec3, device=self.device, requires_grad=model.requires_grad
+            )
 
             # Pre-computed Dahl parameters (frozen during iterations, updated per timestep)
-            self.joint_sigma_start = wp.zeros(model.joint_count, dtype=wp.vec3, device=self.device)
-            self.joint_C_fric = wp.zeros(model.joint_count, dtype=wp.vec3, device=self.device)
+            self.joint_sigma_start = wp.zeros(
+                model.joint_count, dtype=wp.vec3, device=self.device, requires_grad=model.requires_grad
+            )
+            self.joint_C_fric = wp.zeros(
+                model.joint_count, dtype=wp.vec3, device=self.device, requires_grad=model.requires_grad
+            )
 
             # Dahl model configuration
             self.enable_dahl_friction = rigid_enable_dahl_friction
@@ -648,13 +952,23 @@ class SolverVBD(SolverBase):
             if not hasattr(self, "joint_sigma_prev"):
                 # Dahl friction model (cable bending plasticity)
                 # State variables for Dahl hysteresis (persistent across timesteps)
-                self.joint_sigma_prev = wp.zeros(model.joint_count, dtype=wp.vec3, device=self.device)
-                self.joint_kappa_prev = wp.zeros(model.joint_count, dtype=wp.vec3, device=self.device)
-                self.joint_dkappa_prev = wp.zeros(model.joint_count, dtype=wp.vec3, device=self.device)
+                self.joint_sigma_prev = wp.zeros(
+                    model.joint_count, dtype=wp.vec3, device=self.device, requires_grad=model.requires_grad
+                )
+                self.joint_kappa_prev = wp.zeros(
+                    model.joint_count, dtype=wp.vec3, device=self.device, requires_grad=model.requires_grad
+                )
+                self.joint_dkappa_prev = wp.zeros(
+                    model.joint_count, dtype=wp.vec3, device=self.device, requires_grad=model.requires_grad
+                )
 
                 # Pre-computed Dahl parameters (frozen during iterations, updated per timestep)
-                self.joint_sigma_start = wp.zeros(model.joint_count, dtype=wp.vec3, device=self.device)
-                self.joint_C_fric = wp.zeros(model.joint_count, dtype=wp.vec3, device=self.device)
+                self.joint_sigma_start = wp.zeros(
+                    model.joint_count, dtype=wp.vec3, device=self.device, requires_grad=model.requires_grad
+                )
+                self.joint_C_fric = wp.zeros(
+                    model.joint_count, dtype=wp.vec3, device=self.device, requires_grad=model.requires_grad
+                )
 
                 # Dahl model configuration
                 self.enable_dahl_friction = rigid_enable_dahl_friction
@@ -672,10 +986,55 @@ class SolverVBD(SolverBase):
                         self._init_dahl_params(0.5, 1.0, model)
 
             # Yield surface plasticity state (plastic curvature)
-            self.joint_kappa_plastic_prev = wp.zeros(model.joint_count, dtype=wp.vec3, device=self.device)
-            self.joint_kappa_elastic_effective = wp.zeros(model.joint_count, dtype=wp.vec3, device=self.device)
+            self.joint_kappa_plastic_prev = wp.zeros(
+                model.joint_count, dtype=wp.vec3, device=self.device, requires_grad=model.requires_grad
+            )
+            self.joint_kappa_plastic_next = wp.zeros(
+                model.joint_count, dtype=wp.vec3, device=self.device, requires_grad=model.requires_grad
+            )
+            self.joint_bending_plastic_measure_prev = wp.zeros(
+                model.joint_count, dtype=float, device=self.device, requires_grad=model.requires_grad
+            )
+            self.joint_bending_plastic_measure_next = wp.zeros(
+                model.joint_count, dtype=float, device=self.device, requires_grad=model.requires_grad
+            )
+            self.joint_bending_plastic_measure_bend1_prev = wp.zeros(
+                model.joint_count, dtype=float, device=self.device, requires_grad=model.requires_grad
+            )
+            self.joint_bending_plastic_measure_bend1_next = wp.zeros(
+                model.joint_count, dtype=float, device=self.device, requires_grad=model.requires_grad
+            )
+            self.joint_bending_plastic_measure_bend2_prev = wp.zeros(
+                model.joint_count, dtype=float, device=self.device, requires_grad=model.requires_grad
+            )
+            self.joint_bending_plastic_measure_bend2_next = wp.zeros(
+                model.joint_count, dtype=float, device=self.device, requires_grad=model.requires_grad
+            )
+            self.joint_kappa_elastic_effective = wp.zeros(
+                model.joint_count, dtype=wp.vec3, device=self.device, requires_grad=model.requires_grad
+            )
             self.enable_yield_plasticity = rigid_enable_yield_plasticity
-            self.joint_yield_bend = wp.zeros(model.joint_count, dtype=float, device=self.device)
+            self.joint_yield_bend = wp.zeros(
+                model.joint_count, dtype=float, device=self.device, requires_grad=model.requires_grad
+            )
+            self.joint_yield_bend_bend1 = wp.zeros(
+                model.joint_count, dtype=float, device=self.device, requires_grad=model.requires_grad
+            )
+            self.joint_yield_bend_bend2 = wp.zeros(
+                model.joint_count, dtype=float, device=self.device, requires_grad=model.requires_grad
+            )
+            self.joint_plastic_flow_rate = wp.full(
+                model.joint_count, 1.0, dtype=float, device=self.device, requires_grad=model.requires_grad
+            )
+            self.joint_yield_bend_hardening = wp.zeros(
+                model.joint_count, dtype=float, device=self.device, requires_grad=model.requires_grad
+            )
+            self.joint_yield_bend_hardening_bend1 = wp.zeros(
+                model.joint_count, dtype=float, device=self.device, requires_grad=model.requires_grad
+            )
+            self.joint_yield_bend_hardening_bend2 = wp.zeros(
+                model.joint_count, dtype=float, device=self.device, requires_grad=model.requires_grad
+            )
 
             if rigid_enable_yield_plasticity:
                 # Read per-joint yield thresholds from model.vbd if present
@@ -685,6 +1044,18 @@ class SolverVBD(SolverBase):
                 else:
                     # Default: no yield (infinite threshold)
                     self.joint_yield_bend.fill_(0.0)
+                if vbd_attrs is not None and hasattr(vbd_attrs, "yield_bend_bend1"):
+                    self.joint_yield_bend_bend1 = vbd_attrs.yield_bend_bend1
+                if vbd_attrs is not None and hasattr(vbd_attrs, "yield_bend_bend2"):
+                    self.joint_yield_bend_bend2 = vbd_attrs.yield_bend_bend2
+                if vbd_attrs is not None and hasattr(vbd_attrs, "plastic_flow_rate"):
+                    self.joint_plastic_flow_rate = vbd_attrs.plastic_flow_rate
+                if vbd_attrs is not None and hasattr(vbd_attrs, "yield_bend_hardening"):
+                    self.joint_yield_bend_hardening = vbd_attrs.yield_bend_hardening
+                if vbd_attrs is not None and hasattr(vbd_attrs, "yield_bend_hardening_bend1"):
+                    self.joint_yield_bend_hardening_bend1 = vbd_attrs.yield_bend_hardening_bend1
+                if vbd_attrs is not None and hasattr(vbd_attrs, "yield_bend_hardening_bend2"):
+                    self.joint_yield_bend_hardening_bend2 = vbd_attrs.yield_bend_hardening_bend2
 
         # -------------------------------------------------------------
         # Body-particle interaction - shared state
@@ -700,9 +1071,15 @@ class SolverVBD(SolverBase):
         # Pre-computed averaged body-particle soft contact material properties (computed once per step in warmstart)
         # These correspond to body-particle soft contacts and are averaged between model.soft_contact_*
         # and shape material properties.
-        self.body_particle_contact_material_ke = wp.zeros(max_soft_contacts, dtype=float, device=self.device)
-        self.body_particle_contact_material_kd = wp.zeros(max_soft_contacts, dtype=float, device=self.device)
-        self.body_particle_contact_material_mu = wp.zeros(max_soft_contacts, dtype=float, device=self.device)
+        self.body_particle_contact_material_ke = wp.zeros(
+            max_soft_contacts, dtype=float, device=self.device, requires_grad=model.requires_grad
+        )
+        self.body_particle_contact_material_kd = wp.zeros(
+            max_soft_contacts, dtype=float, device=self.device, requires_grad=model.requires_grad
+        )
+        self.body_particle_contact_material_mu = wp.zeros(
+            max_soft_contacts, dtype=float, device=self.device, requires_grad=model.requires_grad
+        )
 
         # Validation
         has_bodies = self.model.body_count > 0
@@ -718,6 +1095,66 @@ class SolverVBD(SolverBase):
     def notify_model_changed(self, flags: int):
         if flags & (SolverNotifyFlags.BODY_PROPERTIES | SolverNotifyFlags.BODY_INERTIAL_PROPERTIES):
             self._refresh_kinematic_state()
+        if flags & SolverNotifyFlags.JOINT_DOF_PROPERTIES:
+            self._refresh_joint_penalty_state()
+
+    @override
+    def _refresh_kinematic_state(self):
+        model = self.model
+        if model.body_count == 0:
+            return
+
+        wp.launch(
+            kernel=_update_effective_inv_mass_inertia_from_body_mass,
+            dim=model.body_count,
+            inputs=[
+                model.body_flags,
+                model.body_mass,
+                self.body_mass_reference,
+                self.body_inertia_reference,
+                self.body_inv_inertia_reference,
+            ],
+            outputs=[
+                self.body_inv_mass_effective,
+                self.body_inertia_effective,
+                self.body_inv_inertia_effective,
+            ],
+            device=model.device,
+        )
+
+    def _refresh_joint_penalty_state(self) -> None:
+        if self.model.joint_count == 0 or not hasattr(self, "joint_penalty_k"):
+            return
+
+        wp.launch(
+            kernel=_refresh_joint_penalty_parameters,
+            dim=self.model.joint_count,
+            inputs=[
+                self.model.joint_type,
+                self.model.joint_qd_start,
+                self.model.joint_dof_dim,
+                self.joint_constraint_start,
+                self.model.joint_target_ke,
+                self.model.joint_target_kd,
+                self.model.joint_limit_ke,
+                self.rigid_joint_linear_k_start,
+                self.rigid_joint_angular_k_start,
+                self.rigid_joint_linear_ke,
+                self.rigid_joint_angular_ke,
+                self.rigid_joint_linear_kd,
+                self.rigid_joint_angular_kd,
+                self.joint_penalty_k,
+                self.joint_penalty_k_min,
+                self.joint_penalty_k_max,
+                self.joint_penalty_kd,
+                int(self.model.requires_grad),
+            ],
+            device=self.device,
+        )
+
+    def _refresh_runtime_parameter_state(self) -> None:
+        self._refresh_kinematic_state()
+        self._refresh_joint_penalty_state()
 
     # =====================================================
     # Initialization Helper Methods
@@ -1032,10 +1469,15 @@ class SolverVBD(SolverBase):
                     pass
 
             # Upload to device: initial penalties, per-constraint caps, damping, and warmstart floors.
-            self.joint_penalty_k_min = wp.array(joint_k_min_np, dtype=float, device=self.device)
-            self.joint_penalty_k_max = wp.array(joint_k_max_np, dtype=float, device=self.device)
-            self.joint_penalty_kd = wp.array(joint_kd_np, dtype=float, device=self.device)
-            return wp.array(joint_k0_np, dtype=float, device=self.device)
+            requires_grad = self.model.requires_grad
+            self.joint_penalty_k_min = wp.array(
+                joint_k_min_np, dtype=float, device=self.device, requires_grad=requires_grad
+            )
+            self.joint_penalty_k_max = wp.array(
+                joint_k_max_np, dtype=float, device=self.device, requires_grad=requires_grad
+            )
+            self.joint_penalty_kd = wp.array(joint_kd_np, dtype=float, device=self.device, requires_grad=requires_grad)
+            return wp.array(joint_k0_np, dtype=float, device=self.device, requires_grad=requires_grad)
 
     def _init_joint_rest_angle(self):
         """Compute per-DOF rest-pose joint angles from ``model.joint_q``.
@@ -1194,6 +1636,113 @@ class SolverVBD(SolverBase):
                 namespace="vbd",
             )
         )
+        builder.add_custom_attribute(
+            ModelBuilder.CustomAttribute(
+                name="plastic_flow_rate",
+                frequency=Model.AttributeFrequency.JOINT,
+                assignment=Model.AttributeAssignment.MODEL,
+                dtype=wp.float32,
+                default=1.0,
+                namespace="vbd",
+            )
+        )
+        builder.add_custom_attribute(
+            ModelBuilder.CustomAttribute(
+                name="yield_bend_hardening",
+                frequency=Model.AttributeFrequency.JOINT,
+                assignment=Model.AttributeAssignment.MODEL,
+                dtype=wp.float32,
+                default=0.0,
+                namespace="vbd",
+            )
+        )
+        builder.add_custom_attribute(
+            ModelBuilder.CustomAttribute(
+                name="yield_bend_hardening_bend1",
+                frequency=Model.AttributeFrequency.JOINT,
+                assignment=Model.AttributeAssignment.MODEL,
+                dtype=wp.float32,
+                default=0.0,
+                namespace="vbd",
+            )
+        )
+        builder.add_custom_attribute(
+            ModelBuilder.CustomAttribute(
+                name="yield_bend_hardening_bend2",
+                frequency=Model.AttributeFrequency.JOINT,
+                assignment=Model.AttributeAssignment.MODEL,
+                dtype=wp.float32,
+                default=0.0,
+                namespace="vbd",
+            )
+        )
+        builder.add_custom_attribute(
+            ModelBuilder.CustomAttribute(
+                name="yield_bend_bend1",
+                frequency=Model.AttributeFrequency.JOINT,
+                assignment=Model.AttributeAssignment.MODEL,
+                dtype=wp.float32,
+                default=0.0,
+                namespace="vbd",
+            )
+        )
+        builder.add_custom_attribute(
+            ModelBuilder.CustomAttribute(
+                name="yield_bend_bend2",
+                frequency=Model.AttributeFrequency.JOINT,
+                assignment=Model.AttributeAssignment.MODEL,
+                dtype=wp.float32,
+                default=0.0,
+                namespace="vbd",
+            )
+        )
+
+    def _set_joint_scalar_parameter(
+        self,
+        target: wp.array,
+        values: float | list[float] | dict[int, float],
+        model: Model,
+        joint_indices: list[int] | None,
+        parameter_name: str,
+    ) -> None:
+        if model.joint_count == 0:
+            raise ValueError("Model has no joints")
+
+        if isinstance(values, dict):
+            for joint_idx, value in values.items():
+                if 0 <= joint_idx < model.joint_count:
+                    target[joint_idx] = float(value)
+                else:
+                    raise ValueError(f"Joint index {joint_idx} out of range [0, {model.joint_count})")
+            return
+
+        if isinstance(values, list):
+            if joint_indices is None:
+                raise ValueError(f"joint_indices must be provided when {parameter_name} is a list")
+            if len(values) != len(joint_indices):
+                raise ValueError(
+                    f"{parameter_name} list length ({len(values)}) must match joint_indices length ({len(joint_indices)})"
+                )
+            for idx, joint_idx in enumerate(joint_indices):
+                if 0 <= joint_idx < model.joint_count:
+                    target[joint_idx] = float(values[idx])
+                else:
+                    raise ValueError(f"Joint index {joint_idx} out of range [0, {model.joint_count})")
+            return
+
+        if isinstance(values, (int, float)):
+            scalar = float(values)
+            if joint_indices is None:
+                target.fill_(scalar)
+            else:
+                for joint_idx in joint_indices:
+                    if 0 <= joint_idx < model.joint_count:
+                        target[joint_idx] = scalar
+                    else:
+                        raise ValueError(f"Joint index {joint_idx} out of range [0, {model.joint_count})")
+            return
+
+        raise TypeError(f"{parameter_name} must be float, list, or dict, got {type(values)}")
 
     def set_cable_yield_plasticity_parameters(
         self, yield_bend: float | list[float] | dict[int, float], model: Model, joint_indices: list[int] | None = None
@@ -1233,43 +1782,131 @@ class SolverVBD(SolverBase):
                 "Yield plasticity is not enabled. Initialize SolverVBD with "
                 "rigid_enable_yield_plasticity=True and ensure the model has joints."
             )
+        self._set_joint_scalar_parameter(self.joint_yield_bend, yield_bend, model, joint_indices, "yield_bend")
+        if hasattr(self, "joint_yield_bend_bend1"):
+            self._set_joint_scalar_parameter(self.joint_yield_bend_bend1, 0.0, model, joint_indices, "yield_bend_bend1")
+        if hasattr(self, "joint_yield_bend_bend2"):
+            self._set_joint_scalar_parameter(self.joint_yield_bend_bend2, 0.0, model, joint_indices, "yield_bend_bend2")
 
-        if model.joint_count == 0:
-            raise ValueError("Model has no joints")
+    def set_cable_plastic_flow_rate(
+        self,
+        plastic_flow_rate: float | list[float] | dict[int, float],
+        model: Model,
+        joint_indices: list[int] | None = None,
+    ) -> None:
+        """Set per-joint plastic flow-rate for cable bending plasticity."""
+        if not self.enable_yield_plasticity or not hasattr(self, "joint_plastic_flow_rate"):
+            raise RuntimeError(
+                "Yield plasticity is not enabled. Initialize SolverVBD with "
+                "rigid_enable_yield_plasticity=True and ensure the model has joints."
+            )
+        self._set_joint_scalar_parameter(
+            self.joint_plastic_flow_rate,
+            plastic_flow_rate,
+            model,
+            joint_indices,
+            "plastic_flow_rate",
+        )
 
-        if isinstance(yield_bend, dict):
-            # Set per-joint thresholds from dictionary
-            for joint_idx, threshold in yield_bend.items():
-                if 0 <= joint_idx < model.joint_count:
-                    self.joint_yield_bend[joint_idx] = threshold
-                else:
-                    raise ValueError(f"Joint index {joint_idx} out of range [0, {model.joint_count})")
-        elif isinstance(yield_bend, list):
-            # Set per-joint thresholds from list
-            if joint_indices is None:
-                raise ValueError("joint_indices must be provided when yield_bend is a list")
-            if len(yield_bend) != len(joint_indices):
-                raise ValueError(f"yield_bend list length ({len(yield_bend)}) must match joint_indices length ({len(joint_indices)})")
-            for idx, joint_idx in enumerate(joint_indices):
-                if 0 <= joint_idx < model.joint_count:
-                    self.joint_yield_bend[joint_idx] = yield_bend[idx]
-                else:
-                    raise ValueError(f"Joint index {joint_idx} out of range [0, {model.joint_count})")
-        elif isinstance(yield_bend, (int, float)):
-            # Set uniform threshold
-            threshold = float(yield_bend)
-            if joint_indices is None:
-                # Apply to all joints
-                self.joint_yield_bend.fill_(threshold)
-            else:
-                # Apply to specific joints only
-                for joint_idx in joint_indices:
-                    if 0 <= joint_idx < model.joint_count:
-                        self.joint_yield_bend[joint_idx] = threshold
-                    else:
-                        raise ValueError(f"Joint index {joint_idx} out of range [0, {model.joint_count})")
-        else:
-            raise TypeError(f"yield_bend must be float, list, or dict, got {type(yield_bend)}")
+    def set_cable_yield_bend_hardening(
+        self,
+        yield_bend_hardening: float | list[float] | dict[int, float],
+        model: Model,
+        joint_indices: list[int] | None = None,
+    ) -> None:
+        """Set per-joint isotropic hardening factor for cable bending plasticity."""
+        if not self.enable_yield_plasticity or not hasattr(self, "joint_yield_bend_hardening"):
+            raise RuntimeError(
+                "Yield plasticity is not enabled. Initialize SolverVBD with "
+                "rigid_enable_yield_plasticity=True and ensure the model has joints."
+            )
+        self._set_joint_scalar_parameter(
+            self.joint_yield_bend_hardening,
+            yield_bend_hardening,
+            model,
+            joint_indices,
+            "yield_bend_hardening",
+        )
+        if hasattr(self, "joint_yield_bend_hardening_bend1"):
+            self._set_joint_scalar_parameter(
+                self.joint_yield_bend_hardening_bend1,
+                0.0,
+                model,
+                joint_indices,
+                "yield_bend_hardening_bend1",
+            )
+        if hasattr(self, "joint_yield_bend_hardening_bend2"):
+            self._set_joint_scalar_parameter(
+                self.joint_yield_bend_hardening_bend2,
+                0.0,
+                model,
+                joint_indices,
+                "yield_bend_hardening_bend2",
+            )
+
+    def set_cable_anisotropic_yield_bend_hardening(
+        self,
+        yield_bend_hardening_bend1: float | list[float] | dict[int, float],
+        yield_bend_hardening_bend2: float | list[float] | dict[int, float],
+        model: Model,
+        joint_indices: list[int] | None = None,
+    ) -> None:
+        """Set directional hardening factors for cable-local bend1 and bend2.
+
+        These per-axis factors add on top of the scalar ``yield_bend_hardening`` term.
+        """
+        if not self.enable_yield_plasticity or not hasattr(self, "joint_yield_bend_hardening_bend1"):
+            raise RuntimeError(
+                "Yield plasticity is not enabled. Initialize SolverVBD with "
+                "rigid_enable_yield_plasticity=True and ensure the model has joints."
+            )
+        self._set_joint_scalar_parameter(
+            self.joint_yield_bend_hardening_bend1,
+            yield_bend_hardening_bend1,
+            model,
+            joint_indices,
+            "yield_bend_hardening_bend1",
+        )
+        self._set_joint_scalar_parameter(
+            self.joint_yield_bend_hardening_bend2,
+            yield_bend_hardening_bend2,
+            model,
+            joint_indices,
+            "yield_bend_hardening_bend2",
+        )
+
+    def set_cable_anisotropic_yield_plasticity_parameters(
+        self,
+        yield_bend_bend1: float | list[float] | dict[int, float],
+        yield_bend_bend2: float | list[float] | dict[int, float],
+        model: Model,
+        joint_indices: list[int] | None = None,
+    ) -> None:
+        """Set an anisotropic elliptical yield surface for cable bending.
+
+        The thresholds apply to the cable-local bend1 and bend2 components. When either
+        array is positive, the yield surface becomes an ellipse instead of the default
+        isotropic circle controlled by ``yield_bend``.
+        """
+        if not self.enable_yield_plasticity or not hasattr(self, "joint_yield_bend_bend1"):
+            raise RuntimeError(
+                "Yield plasticity is not enabled. Initialize SolverVBD with "
+                "rigid_enable_yield_plasticity=True and ensure the model has joints."
+            )
+        self._set_joint_scalar_parameter(
+            self.joint_yield_bend_bend1,
+            yield_bend_bend1,
+            model,
+            joint_indices,
+            "yield_bend_bend1",
+        )
+        self._set_joint_scalar_parameter(
+            self.joint_yield_bend_bend2,
+            yield_bend_bend2,
+            model,
+            joint_indices,
+            "yield_bend_bend2",
+        )
 
     def set_joint_plastic_curvature(self, joint_index: int, kappa_plastic: tuple[float, float, float] | wp.vec3) -> None:
         """Set the plastic curvature for a specific joint.
@@ -1309,6 +1946,13 @@ class SolverVBD(SolverBase):
             dim=self.model.joint_count,
             device=self.device,
         )
+        if hasattr(self, "joint_kappa_plastic_next"):
+            wp.launch(
+                kernel=set_joint_kappa_plastic_kernel,
+                inputs=[self.joint_kappa_plastic_next, joint_index, kappa_vec],
+                dim=self.model.joint_count,
+                device=self.device,
+            )
         wp.synchronize_stream(self.device)
 
     # =====================================================
@@ -1656,6 +2300,7 @@ class SolverVBD(SolverBase):
         if control is None:
             control = self.model.control(clone_variables=False)
 
+        self._refresh_runtime_parameter_state()
         self._initialize_rigid_bodies(state_in, state_out, control, contacts, dt, update_rigid_history)
         self._initialize_particles(state_in, state_out, dt)
 
@@ -1665,6 +2310,21 @@ class SolverVBD(SolverBase):
 
         self._finalize_rigid_bodies(state_out, control, dt)
         self._finalize_particles(state_out, dt)
+
+        if self._differentiable_runtime_parameter_mode and self.model.body_count > 0:
+            # Preserve the translation path coming out of the regular rigid finalize stage,
+            # but take the solved rotation from the fresh differentiable buffer. Rewriting the
+            # full transform back into ``state_out.body_q`` was corrupting large-angle bend
+            # gradients, while using a fully fresh output buffer for both translation and
+            # rotation regressed the runtime mass sensitivity tests.
+            wp.launch(
+                kernel=combine_rigid_body_transforms_dense_differentiable,
+                inputs=[state_out.body_q, self.body_q_tmp],
+                outputs=[self.body_q_final],
+                dim=self.model.body_count,
+                device=self.device,
+            )
+            state_out.body_q = self.body_q_final
 
     def _penetration_free_truncation(self, particle_q_out=None):
         """
@@ -1824,27 +2484,58 @@ class SolverVBD(SolverBase):
                 )
 
             # Forward integrate rigid bodies (snapshots body_q_prev for dynamic bodies only)
-            wp.launch(
-                kernel=forward_step_rigid_bodies,
-                inputs=[
-                    dt,
-                    model.gravity,
-                    model.body_world,
-                    body_f_for_integration,
-                    model.body_com,
-                    model.body_inertia,
-                    self.body_inv_mass_effective,
-                    self.body_inv_inertia_effective,
-                    state_in.body_q,  # input/output
-                    state_in.body_qd,  # input/output
-                ],
-                outputs=[
-                    self.body_inertia_q,
-                    self.body_q_prev,
-                ],
-                dim=model.body_count,
-                device=self.device,
-            )
+            if self._differentiable_runtime_parameter_mode:
+                wp.launch(
+                    kernel=forward_step_rigid_bodies_differentiable,
+                    inputs=[
+                        dt,
+                        model.gravity,
+                        model.body_world,
+                        body_f_for_integration,
+                        model.body_com,
+                        self.body_inertia_effective,
+                        self.body_inv_mass_effective,
+                        self.body_inv_inertia_effective,
+                        state_in.body_q,
+                        state_in.body_qd,
+                    ],
+                    outputs=[
+                        self.body_inertia_q,
+                        self.body_q_prev,
+                        self.body_q_forward,
+                    ],
+                    dim=model.body_count,
+                    device=self.device,
+                )
+                wp.launch(
+                    kernel=copy_rigid_body_transforms_dense_differentiable,
+                    inputs=[self.body_q_forward],
+                    outputs=[state_out.body_q],
+                    dim=model.body_count,
+                    device=self.device,
+                )
+            else:
+                wp.launch(
+                    kernel=forward_step_rigid_bodies,
+                    inputs=[
+                        dt,
+                        model.gravity,
+                        model.body_world,
+                        body_f_for_integration,
+                        model.body_com,
+                        self.body_inertia_effective,
+                        self.body_inv_mass_effective,
+                        self.body_inv_inertia_effective,
+                        state_in.body_q,  # input/output
+                        state_in.body_qd,  # input/output
+                    ],
+                    outputs=[
+                        self.body_inertia_q,
+                        self.body_q_prev,
+                    ],
+                    dim=model.body_count,
+                    device=self.device,
+                )
 
             # In external-rigid mode, callers provide current kinematic body poses in
             # state_out. Forward integration above updates dynamic bodies in state_in
@@ -1937,7 +2628,11 @@ class SolverVBD(SolverBase):
 
                 # Warmstart AVBD penalty parameters for joints using the same cadence
                 # as rigid history updates. Only do this if joint penalties are initialized.
-                if model.joint_count > 0 and hasattr(self, "joint_penalty_k"):
+                if (
+                    model.joint_count > 0
+                    and hasattr(self, "joint_penalty_k")
+                    and not self._differentiable_runtime_parameter_mode
+                ):
                     wp.launch(
                         kernel=warmstart_joints,
                         inputs=[
@@ -2378,68 +3073,136 @@ class SolverVBD(SolverBase):
                     device=self.device,
                 )
 
-            wp.launch(
-                kernel=solve_rigid_body,
-                inputs=[
-                    dt,
-                    color_group,
-                    state_in.body_q,
-                    self.body_q_prev,
-                    self.body_q_joint_rest,
-                    model.body_mass,
-                    self.body_inv_mass_effective,
-                    model.body_inertia,
-                    self.body_inertia_q,
-                    model.body_com,
-                    self.rigid_adjacency,
-                    model.joint_type,
-                    model.joint_enabled,
-                    model.joint_parent,
-                    model.joint_child,
-                    model.joint_X_p,
-                    model.joint_X_c,
-                    model.joint_axis,
-                    model.joint_qd_start,
-                    self.joint_constraint_start,
-                    self.joint_penalty_k,
-                    self.joint_penalty_kd,
-                    self.joint_kappa_plastic_prev,
-                    self.joint_sigma_start,
-                    self.joint_C_fric,
-                    # Drive parameters (DOF-indexed)
-                    model.joint_target_ke,
-                    model.joint_target_kd,
-                    control.joint_target_pos,
-                    control.joint_target_vel,
-                    # Limit parameters (DOF-indexed)
-                    model.joint_limit_lower,
-                    model.joint_limit_upper,
-                    model.joint_limit_ke,
-                    model.joint_limit_kd,
-                    model.joint_dof_dim,
-                    self.joint_rest_angle,
-                    self.body_forces,
-                    self.body_torques,
-                    self.body_hessian_ll,
-                    self.body_hessian_al,
-                    self.body_hessian_aa,
-                ],
-                outputs=[
-                    state_out.body_q,
-                ],
-                dim=color_group.size,
-                device=self.device,
-            )
+            if self._differentiable_runtime_parameter_mode:
+                wp.launch(
+                    kernel=compute_rigid_body_differentiable_wrenches_dense_color,
+                    inputs=[
+                        dt,
+                        color,
+                        model.body_colors,
+                        state_out.body_q,
+                        self.body_q_prev,
+                        self.body_q_joint_rest,
+                        self.body_inv_mass_effective,
+                        model.body_com,
+                        self.rigid_adjacency,
+                        model.joint_type,
+                        model.joint_enabled,
+                        model.joint_parent,
+                        model.joint_child,
+                        model.joint_X_p,
+                        model.joint_X_c,
+                        model.joint_axis,
+                        model.joint_qd_start,
+                        self.joint_constraint_start,
+                        self.joint_penalty_k,
+                        self.joint_penalty_kd,
+                        self.joint_kappa_plastic_prev,
+                        self.joint_sigma_start,
+                        self.joint_C_fric,
+                        model.joint_target_ke,
+                        model.joint_target_kd,
+                        control.joint_target_pos,
+                        control.joint_target_vel,
+                        model.joint_limit_lower,
+                        model.joint_limit_upper,
+                        model.joint_limit_ke,
+                        model.joint_limit_kd,
+                        model.joint_dof_dim,
+                        self.joint_rest_angle,
+                        self.body_forces,
+                        self.body_torques,
+                    ],
+                    outputs=[self.body_force_total, self.body_torque_total],
+                    dim=model.body_count,
+                    device=self.device,
+                )
+                wp.launch(
+                    kernel=compute_rigid_body_differentiable_increments,
+                    inputs=[
+                        dt,
+                        state_out.body_q,
+                        self.body_inv_mass_effective,
+                        self.body_inv_inertia_effective,
+                        self.body_force_total,
+                        self.body_torque_total,
+                    ],
+                    outputs=[self.body_linear_delta, self.body_angular_delta],
+                    dim=model.body_count,
+                    device=self.device,
+                )
+                wp.launch(
+                    kernel=apply_rigid_body_differentiable_updates,
+                    inputs=[
+                        state_out.body_q,
+                        model.body_com,
+                        self.body_linear_delta,
+                        self.body_angular_delta,
+                    ],
+                    outputs=[self.body_q_tmp],
+                    dim=model.body_count,
+                    device=self.device,
+                )
+            else:
+                wp.launch(
+                    kernel=solve_rigid_body,
+                    inputs=[
+                        dt,
+                        color_group,
+                        state_in.body_q,
+                        self.body_q_prev,
+                        self.body_q_joint_rest,
+                        model.body_mass,
+                        self.body_inv_mass_effective,
+                        self.body_inertia_effective,
+                        self.body_inertia_q,
+                        model.body_com,
+                        self.rigid_adjacency,
+                        model.joint_type,
+                        model.joint_enabled,
+                        model.joint_parent,
+                        model.joint_child,
+                        model.joint_X_p,
+                        model.joint_X_c,
+                        model.joint_axis,
+                        model.joint_qd_start,
+                        self.joint_constraint_start,
+                        self.joint_penalty_k,
+                        self.joint_penalty_kd,
+                        self.joint_kappa_plastic_prev,
+                        self.joint_sigma_start,
+                        self.joint_C_fric,
+                        model.joint_target_ke,
+                        model.joint_target_kd,
+                        control.joint_target_pos,
+                        control.joint_target_vel,
+                        model.joint_limit_lower,
+                        model.joint_limit_upper,
+                        model.joint_limit_ke,
+                        model.joint_limit_kd,
+                        model.joint_dof_dim,
+                        self.joint_rest_angle,
+                        self.body_forces,
+                        self.body_torques,
+                        self.body_hessian_ll,
+                        self.body_hessian_al,
+                        self.body_hessian_aa,
+                    ],
+                    outputs=[state_out.body_q],
+                    dim=color_group.size,
+                    device=self.device,
+                )
 
-            wp.launch(
-                kernel=copy_rigid_body_transforms_back,
-                inputs=[color_group, state_out.body_q],
-                outputs=[state_in.body_q],
-                dim=color_group.size,
-                device=self.device,
-            )
+            if not self._differentiable_runtime_parameter_mode:
+                wp.launch(
+                    kernel=copy_rigid_body_transforms_back,
+                    inputs=[color_group, state_out.body_q],
+                    outputs=[state_in.body_q],
+                    dim=color_group.size,
+                    device=self.device,
+                )
 
-        if contacts is not None:
+        if contacts is not None and not self._differentiable_runtime_parameter_mode:
             # AVBD dual update: update adaptive penalties based on constraint violation
             # Update body-body (rigid-rigid) contact penalties
             contact_launch_dim = contacts.rigid_contact_max
@@ -2490,7 +3253,7 @@ class SolverVBD(SolverBase):
                 )
 
         # Update joint penalties at new positions
-        if model.joint_count > 0:
+        if model.joint_count > 0 and not self._differentiable_runtime_parameter_mode:
             wp.launch(
                 kernel=update_duals_joint,
                 dim=model.joint_count,
@@ -2672,7 +3435,7 @@ class SolverVBD(SolverBase):
         if model.body_count == 0:
             return
 
-        if model.joint_dof_count > 0:
+        if model.joint_dof_count > 0 and not self._differentiable_runtime_parameter_mode:
             self.joint_drive_tau.zero_()
             if model.joint_count > 0 and hasattr(self, "joint_constraint_start") and hasattr(self, "joint_penalty_k"):
                 wp.launch(
@@ -2710,7 +3473,7 @@ class SolverVBD(SolverBase):
 
         # Velocity update (BDF1) after all iterations - only when this solver
         # owns rigid AVBD iterations.
-        if self._enable_internal_rigid_solve:
+        if self._enable_internal_rigid_solve and not self._differentiable_runtime_parameter_mode:
             wp.launch(
                 kernel=update_body_velocity,
                 inputs=[
@@ -2727,30 +3490,82 @@ class SolverVBD(SolverBase):
         # This is needed for cable plasticity even in external rigid solver mode.
         if (self.enable_dahl_friction or self.enable_yield_plasticity) and model.joint_count > 0:
             wp.launch(
-                kernel=update_cable_dahl_state,
+                kernel=update_cable_yield_state,
                 inputs=[
                     model.joint_type,
-                    model.joint_enabled,
                     model.joint_parent,
                     model.joint_child,
                     model.joint_X_p,
                     model.joint_X_c,
-                    self.joint_constraint_start,
-                    self.joint_penalty_k_max,
                     state_out.body_q,
                     self.body_q_joint_rest,
-                    self.joint_kappa_plastic_prev,  # input/output
+                    self.joint_kappa_plastic_prev,
                     self.joint_yield_bend,
+                    self.joint_yield_bend_bend1,
+                    self.joint_yield_bend_bend2,
+                    self.joint_plastic_flow_rate,
+                    self.joint_yield_bend_hardening,
+                    self.joint_yield_bend_hardening_bend1,
+                    self.joint_yield_bend_hardening_bend2,
+                    self.joint_bending_plastic_measure_prev,
+                    self.joint_bending_plastic_measure_bend1_prev,
+                    self.joint_bending_plastic_measure_bend2_prev,
+                    self.joint_kappa_plastic_next,
+                    self.joint_bending_plastic_measure_next,
+                    self.joint_bending_plastic_measure_bend1_next,
+                    self.joint_bending_plastic_measure_bend2_next,
                     self.joint_kappa_elastic_effective,
-                    self.joint_dahl_eps_max,
-                    self.joint_dahl_tau,
-                    self.joint_sigma_prev,  # input/output
-                    self.joint_kappa_prev,  # input/output
-                    self.joint_dkappa_prev,  # input/output
                 ],
                 dim=model.joint_count,
                 device=self.device,
             )
+            if not self._differentiable_runtime_parameter_mode:
+                wp.launch(
+                    kernel=update_cable_dahl_state,
+                    inputs=[
+                        model.joint_type,
+                        model.joint_enabled,
+                        self.joint_constraint_start,
+                        self.joint_penalty_k_max,
+                        self.joint_kappa_elastic_effective,
+                        self.joint_dahl_eps_max,
+                        self.joint_dahl_tau,
+                        self.joint_sigma_prev,  # input/output
+                        self.joint_kappa_prev,  # input/output
+                        self.joint_dkappa_prev,  # input/output
+                    ],
+                    dim=model.joint_count,
+                    device=self.device,
+                )
+            if not self._differentiable_runtime_parameter_mode:
+                wp.launch(
+                    kernel=copy_vec3_array_kernel,
+                    inputs=[self.joint_kappa_plastic_next],
+                    outputs=[self.joint_kappa_plastic_prev],
+                    dim=model.joint_count,
+                    device=self.device,
+                )
+                wp.launch(
+                    kernel=copy_float_array_kernel,
+                    inputs=[self.joint_bending_plastic_measure_next],
+                    outputs=[self.joint_bending_plastic_measure_prev],
+                    dim=model.joint_count,
+                    device=self.device,
+                )
+                wp.launch(
+                    kernel=copy_float_array_kernel,
+                    inputs=[self.joint_bending_plastic_measure_bend1_next],
+                    outputs=[self.joint_bending_plastic_measure_bend1_prev],
+                    dim=model.joint_count,
+                    device=self.device,
+                )
+                wp.launch(
+                    kernel=copy_float_array_kernel,
+                    inputs=[self.joint_bending_plastic_measure_bend2_next],
+                    outputs=[self.joint_bending_plastic_measure_bend2_prev],
+                    dim=model.joint_count,
+                    device=self.device,
+                )
 
     def _collision_detection_penetration_free(self, current_state: State):
         # particle_displacements is based on pos_prev_collision_detection
