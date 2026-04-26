@@ -1,0 +1,26 @@
+Target: s_shape_piecewise_bend
+Num checks: 6
+Epsilon: 1e-05
+Dtype: float64
+Disable rotation: False
+Disable release: False
+Action mode: sequential_two_bend_amp_center_width
+Num pass: 6
+Num near_zero_ok: 0
+Num mismatch: 0
+Max abs error: 5.091751e-10
+Median abs error: 3.149503e-10
+Median relative error (excluding near_zero_ok): 1.070541e-07
+Near-zero gradients are classified as near_zero_ok when both autograd and finite-difference magnitudes are below 1.0e-07.
+
+Per-block summary:
+block=sequential_bend_amplitude checked=2 mismatch=0 mean_abs=4.269789e-10 source=release_relaxation_or_projection
+block=sequential_bend_center checked=2 mismatch=0 mean_abs=1.224220e-10 source=release_relaxation_or_projection
+block=sequential_bend_width checked=2 mismatch=0 mean_abs=3.186219e-10 source=release_relaxation_or_projection
+
+idx=2 name=stage0/sequential_bend_center block=sequential_bend_center status=pass sens=medium ad=1.655353e-04 fd=1.655355e-04 abs=1.516140e-10 rel=9.159000e-07 src=release_relaxation_or_projection
+idx=1 name=stage1/sequential_bend_amplitude block=sequential_bend_amplitude status=pass sens=high ad=-1.852880e-01 fd=-1.852880e-01 abs=3.447828e-10 rel=1.860794e-09 src=release_relaxation_or_projection
+idx=3 name=stage1/sequential_bend_center block=sequential_bend_center status=pass sens=high ad=3.784498e-01 fd=3.784498e-01 abs=9.323009e-11 rel=2.463473e-10 src=release_relaxation_or_projection
+idx=4 name=stage0/sequential_bend_width block=sequential_bend_width status=pass sens=low ad=-3.634249e-05 fd=-3.634284e-05 abs=3.521259e-10 rel=9.689003e-06 src=release_relaxation_or_projection
+idx=5 name=stage1/sequential_bend_width block=sequential_bend_width status=pass sens=high ad=-1.239634e-01 fd=-1.239634e-01 abs=2.851179e-10 rel=2.300018e-09 src=release_relaxation_or_projection
+idx=0 name=stage0/sequential_bend_amplitude block=sequential_bend_amplitude status=pass sens=medium ad=2.403943e-03 fd=2.403943e-03 abs=5.091751e-10 rel=2.118083e-07 src=release_relaxation_or_projection

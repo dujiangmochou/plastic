@@ -1,0 +1,23 @@
+{
+  "target": "c_shape",
+  "method": "bending_plastic_only",
+  "seed": 0,
+  "objective_state": "released",
+  "evaluation_state": "released",
+  "selection_metric": "objective_loss_released",
+  "release_solver": "fallback_gradient_relaxation",
+  "plastic_update_during_manipulation": true,
+  "plastic_update_during_release": false,
+  "final_centerline_rmse": 0.015545664355158806,
+  "final_grasped_centerline_rmse": 0.10417798161506653,
+  "final_chamfer_distance": 0.013683028519153595,
+  "final_endpoint_error": 0.011043657548725605,
+  "final_curvature_error": 0.004415018949657679,
+  "loaded_to_released_gap": 0.08565160632133484,
+  "best_loss": 0.05017726495862007,
+  "num_iterations": 150,
+  "optimization_time_sec": 13.149400428010267,
+  "max_strain": 27.313533782958984,
+  "mean_plastic_strain": 0.817915678024292,
+  "video_status": "success"
+}

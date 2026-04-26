@@ -1,0 +1,23 @@
+{
+  "target": "s_shape",
+  "method": "elastic_only",
+  "seed": 1,
+  "objective_state": "released",
+  "evaluation_state": "released",
+  "selection_metric": "objective_loss_released",
+  "release_solver": "fallback_gradient_relaxation",
+  "plastic_update_during_manipulation": false,
+  "plastic_update_during_release": false,
+  "final_centerline_rmse": 0.06626404076814651,
+  "final_grasped_centerline_rmse": 0.06660863012075424,
+  "final_chamfer_distance": 0.03285197168588638,
+  "final_endpoint_error": 0.04783572256565094,
+  "final_curvature_error": 0.01214473694562912,
+  "loaded_to_released_gap": 0.003384094685316086,
+  "best_loss": 0.07226208597421646,
+  "num_iterations": 150,
+  "optimization_time_sec": 12.678683157006162,
+  "max_strain": 0.6440973877906799,
+  "mean_plastic_strain": 0.0,
+  "video_status": "success"
+}

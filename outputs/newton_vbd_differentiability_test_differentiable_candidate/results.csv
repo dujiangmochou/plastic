@@ -1,0 +1,2 @@
+solver,can_forward,can_backward,grad_exists,grad_finite,finite_difference_checked,finite_difference_relative_error,differentiability_status,failure_reason,runtime_sec
+newton_vbd_differentiable,False,False,False,False,False,,failed,newton_vbd_differentiable is not verified in this repo; use newton_vbd_forward for evaluation.,4.462999640963972e-06

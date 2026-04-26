@@ -1,0 +1,28 @@
+Target: c_shape
+Num checks: 10
+Epsilon: 1e-05
+Dtype: float64
+Disable rotation: False
+Disable release: False
+Num pass: 10
+Num near_zero_ok: 0
+Num mismatch: 0
+Max abs error: 3.592582e-12
+Median abs error: 1.834202e-12
+Median relative error (excluding near_zero_ok): 1.879284e-10
+Near-zero gradients are classified as near_zero_ok when both autograd and finite-difference magnitudes are below 1.0e-07.
+
+Per-block summary:
+block=orientation_waypoint checked=4 mismatch=0 mean_abs=1.638196e-12 source=rotation_log_or_frame_projection
+block=translation_waypoint checked=6 mismatch=0 mean_abs=2.140253e-12 source=release_relaxation_or_projection
+
+idx=74 name=g1/wp4/tz block=translation_waypoint status=pass sens=medium ad=-8.954913e-03 fd=-8.954913e-03 abs=2.156237e-12 rel=2.407882e-10 src=release_relaxation_or_projection
+idx=78 name=g1/wp5/tx block=translation_waypoint status=pass sens=high ad=-1.586657e-02 fd=-1.586657e-02 abs=1.970306e-12 rel=1.241797e-10 src=release_relaxation_or_projection
+idx=56 name=g1/wp1/tz block=translation_waypoint status=pass sens=high ad=-1.329035e-02 fd=-1.329035e-02 abs=1.698098e-12 rel=1.277693e-10 src=release_relaxation_or_projection
+idx=45 name=g0/wp7/rx block=orientation_waypoint status=pass sens=low ad=5.204682e-07 fd=5.204698e-07 abs=1.566638e-12 rel=3.010046e-06 src=rotation_log_or_frame_projection
+idx=24 name=g0/wp4/tx block=translation_waypoint status=pass sens=high ad=2.271575e-02 fd=2.271575e-02 abs=3.068188e-12 rel=1.350687e-10 src=release_relaxation_or_projection
+idx=3 name=g0/wp0/rx block=orientation_waypoint status=pass sens=low ad=4.591845e-06 fd=4.591845e-06 abs=2.211783e-13 rel=4.816764e-08 src=rotation_log_or_frame_projection
+idx=1 name=g0/wp0/ty block=translation_waypoint status=pass sens=high ad=-1.163753e-01 fd=-1.163753e-01 abs=9.886814e-13 rel=8.495626e-12 src=release_relaxation_or_projection
+idx=28 name=g0/wp4/ry block=orientation_waypoint status=pass sens=medium ad=1.161773e-04 fd=1.161773e-04 abs=3.592582e-12 rel=3.092327e-08 src=rotation_log_or_frame_projection
+idx=16 name=g0/wp2/ry block=orientation_waypoint status=pass sens=medium ad=1.402503e-04 fd=1.402503e-04 abs=1.172386e-12 rel=8.359238e-09 src=rotation_log_or_frame_projection
+idx=6 name=g0/wp1/tx block=translation_waypoint status=pass sens=high ad=2.608173e-02 fd=2.608173e-02 abs=2.960007e-12 rel=1.134897e-10 src=release_relaxation_or_projection

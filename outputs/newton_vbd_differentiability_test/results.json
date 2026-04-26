@@ -1,0 +1,14 @@
+[
+  {
+    "solver": "newton_vbd_forward",
+    "can_forward": true,
+    "can_backward": false,
+    "grad_exists": false,
+    "grad_finite": false,
+    "finite_difference_checked": false,
+    "finite_difference_relative_error": null,
+    "differentiability_status": "forward_only",
+    "failure_reason": "element 0 of tensors does not require grad and does not have a grad_fn",
+    "runtime_sec": 0.3997583479977038
+  }
+]

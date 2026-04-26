@@ -1,0 +1,58 @@
+Target: c_shape
+Num checks: 40
+Epsilon: 1e-05
+Dtype: float64
+Disable rotation: False
+Disable release: False
+Num pass: 34
+Num near_zero_ok: 6
+Num mismatch: 0
+Max abs error: 8.936133e-10
+Median abs error: 1.982233e-12
+Median relative error (excluding near_zero_ok): 2.237310e-09
+Near-zero gradients are classified as near_zero_ok when both autograd and finite-difference magnitudes are below 1.0e-07.
+
+Per-block summary:
+block=orientation_waypoint checked=21 mismatch=0 mean_abs=1.065037e-12 source=rotation_log_or_frame_projection
+block=translation_waypoint checked=19 mismatch=0 mean_abs=6.641522e-11 source=release_relaxation_or_projection
+
+idx=110 name=g1/wp8/tz block=translation_waypoint status=pass sens=medium ad=-7.699041e-03 fd=-7.699041e-03 abs=1.862673e-12 rel=2.419357e-10 src=release_relaxation_or_projection
+idx=118 name=g1/wp9/ry block=orientation_waypoint status=pass sens=low ad=-3.404035e-05 fd=-3.404035e-05 abs=1.777155e-12 rel=5.220729e-08 src=rotation_log_or_frame_projection
+idx=55 name=g0/wp9/ty block=translation_waypoint status=pass sens=medium ad=-7.082545e-03 fd=-7.082545e-03 abs=1.038347e-11 rel=1.466065e-09 src=release_relaxation_or_projection
+idx=62 name=g1/wp0/tz block=translation_waypoint status=pass sens=high ad=-2.468023e-02 fd=-2.468023e-02 abs=9.656299e-11 rel=3.912565e-09 src=release_relaxation_or_projection
+idx=108 name=g1/wp8/tx block=translation_waypoint status=pass sens=medium ad=-2.286333e-03 fd=-2.286333e-03 abs=5.477980e-12 rel=2.395968e-09 src=release_relaxation_or_projection
+idx=9 name=g0/wp1/rx block=orientation_waypoint status=near_zero_ok sens=near_zero ad=3.254041e-19 fd=0.000000e+00 abs=3.254041e-19 rel=3.254041e-11 src=rotation_log_or_frame_projection
+idx=1 name=g0/wp0/ty block=translation_waypoint status=pass sens=high ad=-3.944328e-02 fd=-3.944328e-02 abs=3.057295e-11 rel=7.751116e-10 src=release_relaxation_or_projection
+idx=98 name=g1/wp6/tz block=translation_waypoint status=pass sens=high ad=-1.456572e-02 fd=-1.456572e-02 abs=7.606745e-13 rel=5.222360e-11 src=release_relaxation_or_projection
+idx=80 name=g1/wp3/tz block=translation_waypoint status=pass sens=high ad=-2.156418e-02 fd=-2.156418e-02 abs=6.448012e-12 rel=2.990150e-10 src=release_relaxation_or_projection
+idx=22 name=g0/wp3/ry block=orientation_waypoint status=pass sens=low ad=-8.099426e-05 fd=-8.099426e-05 abs=1.570711e-13 rel=1.939286e-09 src=rotation_log_or_frame_projection
+idx=3 name=g0/wp0/rx block=orientation_waypoint status=near_zero_ok sens=near_zero ad=3.330076e-19 fd=0.000000e+00 abs=3.330076e-19 rel=3.330076e-11 src=rotation_log_or_frame_projection
+idx=59 name=g0/wp9/rz block=orientation_waypoint status=pass sens=medium ad=-2.052059e-04 fd=-2.052059e-04 abs=4.592510e-12 rel=2.238001e-08 src=rotation_log_or_frame_projection
+idx=2 name=g0/wp0/tz block=translation_waypoint status=pass sens=high ad=8.025673e-02 fd=8.025673e-02 abs=8.936133e-10 rel=1.113443e-08 src=release_relaxation_or_projection
+idx=19 name=g0/wp3/ty block=translation_waypoint status=pass sens=high ad=-3.822353e-02 fd=-3.822353e-02 abs=1.217425e-11 rel=3.185016e-10 src=release_relaxation_or_projection
+idx=42 name=g0/wp7/tx block=translation_waypoint status=pass sens=medium ad=3.837055e-03 fd=3.837055e-03 abs=1.542011e-11 rel=4.018736e-09 src=release_relaxation_or_projection
+idx=92 name=g1/wp5/tz block=translation_waypoint status=pass sens=high ad=-1.728000e-02 fd=-1.728000e-02 abs=1.789856e-12 rel=1.035796e-10 src=release_relaxation_or_projection
+idx=6 name=g0/wp1/tx block=translation_waypoint status=pass sens=medium ad=5.525433e-03 fd=5.525433e-03 abs=1.148545e-11 rel=2.078652e-09 src=release_relaxation_or_projection
+idx=107 name=g1/wp7/rz block=orientation_waypoint status=pass sens=medium ad=-3.909080e-04 fd=-3.909080e-04 abs=2.522571e-13 rel=6.453108e-10 src=rotation_log_or_frame_projection
+idx=10 name=g0/wp1/ry block=orientation_waypoint status=pass sens=low ad=-8.461949e-05 fd=-8.461949e-05 abs=2.100230e-12 rel=2.481970e-08 src=rotation_log_or_frame_projection
+idx=50 name=g0/wp8/tz block=translation_waypoint status=pass sens=high ad=2.416869e-02 fd=2.416869e-02 abs=1.452187e-11 rel=6.008547e-10 src=release_relaxation_or_projection
+idx=57 name=g0/wp9/rx block=orientation_waypoint status=near_zero_ok sens=near_zero ad=4.584627e-20 fd=0.000000e+00 abs=4.584627e-20 rel=4.584627e-12 src=rotation_log_or_frame_projection
+idx=90 name=g1/wp5/tx block=translation_waypoint status=pass sens=medium ad=-4.161042e-03 fd=-4.161042e-03 abs=1.699556e-11 rel=4.084449e-09 src=release_relaxation_or_projection
+idx=70 name=g1/wp1/ry block=orientation_waypoint status=pass sens=medium ad=-2.055730e-04 fd=-2.055730e-04 abs=3.184193e-14 rel=1.548936e-10 src=rotation_log_or_frame_projection
+idx=73 name=g1/wp2/ty block=translation_waypoint status=pass sens=high ad=3.777356e-02 fd=3.777356e-02 abs=2.726970e-11 rel=7.219255e-10 src=release_relaxation_or_projection
+idx=41 name=g0/wp6/rz block=orientation_waypoint status=pass sens=medium ad=-8.648248e-04 fd=-8.648248e-04 abs=1.396347e-12 rel=1.614601e-09 src=rotation_log_or_frame_projection
+idx=28 name=g0/wp4/ry block=orientation_waypoint status=pass sens=low ad=-7.297402e-05 fd=-7.297402e-05 abs=6.213201e-13 rel=8.514264e-09 src=rotation_log_or_frame_projection
+idx=106 name=g1/wp7/ry block=orientation_waypoint status=pass sens=medium ad=-1.118685e-04 fd=-1.118685e-04 abs=1.387964e-12 rel=1.240710e-08 src=rotation_log_or_frame_projection
+idx=46 name=g0/wp7/ry block=orientation_waypoint status=pass sens=low ad=-3.999276e-05 fd=-3.999276e-05 abs=8.220503e-13 rel=2.055498e-08 src=rotation_log_or_frame_projection
+idx=83 name=g1/wp3/rz block=orientation_waypoint status=pass sens=medium ad=-7.505587e-04 fd=-7.505587e-04 abs=1.864235e-12 rel=2.483797e-09 src=rotation_log_or_frame_projection
+idx=69 name=g1/wp1/rx block=orientation_waypoint status=near_zero_ok sens=near_zero ad=1.897592e-19 fd=0.000000e+00 abs=1.897592e-19 rel=1.897592e-11 src=rotation_log_or_frame_projection
+idx=93 name=g1/wp5/rx block=orientation_waypoint status=near_zero_ok sens=near_zero ad=1.321719e-19 fd=0.000000e+00 abs=1.321719e-19 rel=1.321719e-11 src=rotation_log_or_frame_projection
+idx=15 name=g0/wp2/rx block=orientation_waypoint status=near_zero_ok sens=near_zero ad=3.092835e-19 fd=0.000000e+00 abs=3.092835e-19 rel=3.092835e-11 src=rotation_log_or_frame_projection
+idx=101 name=g1/wp6/rz block=orientation_waypoint status=pass sens=medium ad=-5.007986e-04 fd=-5.007986e-04 abs=2.214283e-12 rel=4.421504e-09 src=rotation_log_or_frame_projection
+idx=53 name=g0/wp8/rz block=orientation_waypoint status=pass sens=medium ad=-4.572494e-04 fd=-4.572494e-04 abs=1.313115e-12 rel=2.871770e-09 src=rotation_log_or_frame_projection
+idx=0 name=g0/wp0/tx block=translation_waypoint status=pass sens=medium ad=5.525741e-03 fd=5.525741e-03 abs=1.527713e-11 rel=2.764721e-09 src=release_relaxation_or_projection
+idx=35 name=g0/wp5/rz block=orientation_waypoint status=pass sens=medium ad=-1.028812e-03 fd=-1.028812e-03 abs=3.091977e-12 rel=3.005386e-09 src=rotation_log_or_frame_projection
+idx=26 name=g0/wp4/tz block=translation_waypoint status=pass sens=high ad=6.223715e-02 fd=6.223715e-02 abs=4.533675e-11 rel=7.284516e-10 src=release_relaxation_or_projection
+idx=68 name=g1/wp1/tz block=translation_waypoint status=pass sens=high ad=-2.425487e-02 fd=-2.425487e-02 abs=2.689874e-11 rel=1.109004e-09 src=release_relaxation_or_projection
+idx=52 name=g0/wp8/ry block=orientation_waypoint status=pass sens=low ad=-2.591983e-05 fd=-2.591983e-05 abs=7.434256e-13 rel=2.868173e-08 src=rotation_log_or_frame_projection
+idx=61 name=g1/wp0/ty block=translation_waypoint status=pass sens=high ad=3.801332e-02 fd=3.801332e-02 abs=2.903768e-11 rel=7.638816e-10 src=release_relaxation_or_projection

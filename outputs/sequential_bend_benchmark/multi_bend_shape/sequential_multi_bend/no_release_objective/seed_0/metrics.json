@@ -1,0 +1,109 @@
+{
+  "target": "multi_bend_shape",
+  "method": "no_release_objective",
+  "model_definition": "bending_plastic_elastic_twist_stretch",
+  "seed": 0,
+  "objective_state": "grasped_final",
+  "evaluation_state": "released",
+  "selection_metric": "objective_loss_grasped_final",
+  "release_solver": "fallback_gradient_relaxation",
+  "release_solver_differentiable": true,
+  "release_solver_notes": "Differentiable relaxation toward wrapper-side plastic rest state.",
+  "plastic_update_during_manipulation": true,
+  "plastic_update_during_release": false,
+  "action_init_mode": "heuristic_plus_noise",
+  "restart_seeds": [
+    0,
+    1,
+    2
+  ],
+  "num_random_restarts": 3,
+  "best_restart_id": 1,
+  "initial_action_norm": 0.3425121009349823,
+  "final_action_norm": 2.4243335723876953,
+  "initial_action_checksum": "cd101d72cf4a7f24",
+  "final_action_checksum": "4cef53e17a78fff9",
+  "final_centerline_rmse": 0.0728105828166008,
+  "final_grasped_centerline_rmse": 0.0728268101811409,
+  "final_released_centerline_rmse": 0.0728105828166008,
+  "final_chamfer_distance": 0.030144883319735527,
+  "final_endpoint_error": 0.054090164601802826,
+  "final_curvature_error": 0.021537285298109055,
+  "final_orientation_error": 1.7610445022583008,
+  "pseudo_twist_error": 0.701904833316803,
+  "loaded_to_released_gap": 0.002894236706197262,
+  "length_error": 2.9802322387695312e-08,
+  "energy_before_release": 5.71207332611084,
+  "energy_after_release": 0.0003749461320694536,
+  "release_energy_drop": 5.71169837997877,
+  "final_curvature_rmse": 0.021537285298109055,
+  "signed_curvature_rmse": 26.09702491760254,
+  "curvature_sign_accuracy": 0.3333333333333333,
+  "positive_region_curvature_error": 20.041584968566895,
+  "negative_region_curvature_error": 14.964344024658203,
+  "bend_region_curvature_errors": {
+    "positive_bend_1": 8.01524543762207,
+    "negative_bend": 14.964344024658203,
+    "positive_bend_2": 32.06792449951172
+  },
+  "mean_abs_released_curvature": 3.615337371826172,
+  "mean_abs_target_curvature": 22.1131534576416,
+  "plastic_curvature_region_error": 25.127715746561687,
+  "plastic_curvature_sign_accuracy": 0.6666666666666666,
+  "best_loss": 3.7788586616516113,
+  "num_iterations": 100,
+  "optimization_time_sec": 58.10666050199961,
+  "max_strain": 13.215415000915527,
+  "mean_plastic_bending_strain": 1.7643589973449707,
+  "bending_plastic_norm": 19.046016693115234,
+  "mean_plastic_curvature": 3.5287179946899414,
+  "max_plastic_curvature": 11.266670227050781,
+  "action_mode": "sequential_multi_bend",
+  "target_bend_regions": [
+    {
+      "name": "positive_bend_1",
+      "center_s": 0.25,
+      "width_s": 0.12,
+      "target_sign": 1
+    },
+    {
+      "name": "negative_bend",
+      "center_s": 0.5,
+      "width_s": 0.12,
+      "target_sign": -1
+    },
+    {
+      "name": "positive_bend_2",
+      "center_s": 0.75,
+      "width_s": 0.12,
+      "target_sign": 1
+    }
+  ],
+  "bend_centers_s": [
+    0.25,
+    0.5,
+    0.75
+  ],
+  "bend_widths_s": [
+    0.11999999731779099,
+    0.11999999731779099,
+    0.11999999731779099
+  ],
+  "bend_signs": [
+    1.0,
+    -1.0,
+    1.0
+  ],
+  "optimized_bend_amplitudes": [
+    3.0316479206085205,
+    -3.872800827026367,
+    14.036563873291016
+  ],
+  "optimized_bend_plane_angles": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "sequential_num_stages": 3,
+  "video_status": "success"
+}

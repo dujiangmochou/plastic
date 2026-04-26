@@ -1,0 +1,16 @@
+target,method,seed,restart_id,restart_seed,action_init_mode,initial_action_norm,initial_action_checksum
+c_shape,full,0,0,0,heuristic_plus_noise,1.1240155696868896,34db15bdd850c48b
+c_shape,full,0,1,1,heuristic_plus_noise,1.132574200630188,4d50e1003515d921
+c_shape,full,0,2,2,heuristic_plus_noise,1.1250619888305664,a010803abd258ba2
+c_shape,full,1,0,1009,heuristic_plus_noise,1.266241431236267,c5ec9305f1386e9a
+c_shape,full,1,1,1010,heuristic_plus_noise,1.1601444482803345,d980ffbfbdaf61f9
+c_shape,full,1,2,1011,heuristic_plus_noise,1.0493509769439697,bec2c4d24bbb6d0d
+c_shape,full,2,0,2018,heuristic_plus_noise,1.1323035955429077,5b09d96a7d7cf2a6
+c_shape,full,2,1,2019,heuristic_plus_noise,1.198738932609558,f67f80c23e8ff4f4
+c_shape,full,2,2,2020,heuristic_plus_noise,1.0690377950668335,c08851b6b183f4ef
+c_shape,full,3,0,3027,heuristic_plus_noise,1.1151931285858154,96e4abe9cc59357d
+c_shape,full,3,1,3028,heuristic_plus_noise,1.2184115648269653,19a9b514cc642862
+c_shape,full,3,2,3029,heuristic_plus_noise,1.0819958448410034,37ec7402825dda68
+c_shape,full,4,0,4036,heuristic_plus_noise,1.0364214181900024,3021e73ed2f2f746
+c_shape,full,4,1,4037,heuristic_plus_noise,1.1488322019577026,662afe8d941f52cb
+c_shape,full,4,2,4038,heuristic_plus_noise,1.0199635028839111,a619c075e0b87052

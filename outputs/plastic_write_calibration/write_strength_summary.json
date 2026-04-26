@@ -1,0 +1,31 @@
+{
+  "target": "s_shape_piecewise_bend",
+  "num_trials": 176,
+  "kernel": "raised_cosine",
+  "best_by_released_to_target_ratio": {
+    "trial_index": 131,
+    "center_s": 0.32,
+    "width_s": 0.18,
+    "amplitude": 6.0,
+    "num_steps_per_stage": 50,
+    "bending_yield": 0.03,
+    "bending_plastic_rate": 1.0,
+    "manipulation_bend_gain": 8.0,
+    "kernel": "raised_cosine",
+    "commanded_bend_profile_integral": 3.0362823009490967,
+    "plastic_update_activation_mean": 17.14252471923828,
+    "plastic_update_activation_max": 134.00328063964844,
+    "plastic_increment_norm": 60.350364685058594,
+    "plastic_curvature_integral": 2.9999420642852783,
+    "released_curvature_integral": 1.3010303974151611,
+    "target_curvature_integral": 0.9513840675354004,
+    "plastic_to_target_ratio": 3.1532397552722866,
+    "released_to_target_ratio": 1.3675133332698475,
+    "release_efficiency": 0.43368517442523524,
+    "max_strain": 45.12483215332031,
+    "no_nan": true
+  },
+  "max_released_to_target_ratio": 1.3675133332698475,
+  "max_plastic_to_target_ratio": 3.1532397552722866,
+  "notes": "Calibration uses staged local-bend rollout and plastic update; it does not overwrite plastic state."
+}

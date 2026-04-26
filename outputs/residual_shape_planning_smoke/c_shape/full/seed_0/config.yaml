@@ -1,0 +1,63 @@
+simulation:
+  num_segments: 16
+  dlo_length: 0.35
+  dt: 0.01
+  manipulation_steps: 100
+  release_steps: 100
+  device: cpu
+  manipulation_blend: 0.45
+  rotation_blend: 0.35
+  smoothing_strength: 0.18
+  smoothing_steps: 2
+  gripper_sigma: 3.5
+  transient_loaded_blend: 0.7
+material:
+  bending_stiffness: 1.0
+  twisting_stiffness: 0.5
+  stretching_stiffness: 10.0
+  shearing_stiffness: 5.0
+  bending_yield: 0.2
+  twisting_yield: 0.2
+  stretching_yield: 0.1
+  shearing_yield: 0.1
+  bending_plastic_rate: 0.2
+  twisting_plastic_rate: 0.1
+  stretching_plastic_rate: 0.05
+  shearing_plastic_rate: 0.05
+  smooth_beta: 0.01
+action:
+  num_waypoints: 8
+  use_two_grippers: true
+  use_orientation: true
+  max_translation_per_waypoint: 0.05
+  max_rotation_per_waypoint: 0.5
+  initialization: heuristic
+  random_init_std: 0.25
+  heuristic_scale: 0.4
+release:
+  num_steps: 100
+  damping: 0.95
+  update_plastic_during_release: false
+loss:
+  centerline_weight: 1.0
+  chamfer_weight: 0.0
+  endpoint_weight: 0.1
+  curvature_weight: 0.1
+  orientation_weight: 0.0
+  strain_limit_weight: 0.01
+  action_smoothness_weight: 0.01
+  strain_limit: 1.5
+optimization:
+  num_iterations: 20
+  optimizer: adam
+  learning_rate: 0.01
+  gradient_clip_norm: 1.0
+  num_random_restarts: 1
+  use_lbfgs_refinement: false
+  seed: 0
+  log_every: 10
+planning:
+  method: full
+  plastic_mode: full
+  objective_state: release
+  search_strategy: gradient

@@ -1,0 +1,14 @@
+{
+  "target": "c_shape",
+  "method": "elastic_only",
+  "seed": 0,
+  "final_centerline_rmse": 0.17161375284194946,
+  "final_chamfer_distance": 0.099620521068573,
+  "final_endpoint_error": 0.17628848552703857,
+  "final_curvature_error": 0.003215525299310684,
+  "best_loss": 0.19020703434944153,
+  "num_iterations": 20,
+  "optimization_time_sec": 14.118187247993774,
+  "max_strain": 5.561479091644287,
+  "mean_plastic_strain": 0.0
+}

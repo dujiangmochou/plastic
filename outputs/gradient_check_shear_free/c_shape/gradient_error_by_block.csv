@@ -1,0 +1,3 @@
+block,num_checked,num_pass,num_near_zero_ok,num_mismatch,mean_abs_error,max_abs_error,median_relative_error,suspected_source
+orientation_waypoint,21,21,0,0,1.4512017928990197e-12,2.757589946320027e-12,5.290809012929143e-09,rotation_log_or_frame_projection
+translation_waypoint,19,19,0,0,1.0513229838046263e-10,9.854982802037782e-10,3.3685446580549387e-09,release_relaxation_or_projection

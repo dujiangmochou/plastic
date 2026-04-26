@@ -1,0 +1,20 @@
+Target: s_shape_piecewise_bend
+Num checks: 2
+Epsilon: 1e-05
+Dtype: float64
+Disable rotation: False
+Disable release: False
+Action mode: sequential_two_bend
+Num pass: 2
+Num near_zero_ok: 0
+Num mismatch: 0
+Max abs error: 4.558760e-11
+Median abs error: 3.972924e-11
+Median relative error (excluding near_zero_ok): 3.806016e-10
+Near-zero gradients are classified as near_zero_ok when both autograd and finite-difference magnitudes are below 1.0e-07.
+
+Per-block summary:
+block=sequential_bend_amplitude checked=2 mismatch=0 mean_abs=3.972924e-11 source=release_relaxation_or_projection
+
+idx=0 name=stage0/sequential_bend_amplitude block=sequential_bend_amplitude status=pass sens=high ad=1.046567e-01 fd=1.046567e-01 abs=4.558760e-11 rel=4.355919e-10 src=release_relaxation_or_projection
+idx=1 name=stage1/sequential_bend_amplitude block=sequential_bend_amplitude status=pass sens=high ad=-1.040224e-01 fd=-1.040224e-01 abs=3.387088e-11 rel=3.256114e-10 src=release_relaxation_or_projection

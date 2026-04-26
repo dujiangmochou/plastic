@@ -1,0 +1,70 @@
+{
+  "target": "s_shape_piecewise_bend",
+  "num_checks": 2,
+  "num_checked": 2,
+  "num_pass": 2,
+  "num_near_zero_ok": 0,
+  "num_mismatch": 0,
+  "epsilon": 1e-05,
+  "dtype": "float64",
+  "disable_rotation": false,
+  "disable_release": false,
+  "action_mode": "sequential_two_bend",
+  "near_zero_threshold": 1e-07,
+  "checks": [
+    {
+      "index": 0,
+      "parameter_index": 0,
+      "parameter_name": "stage0/sequential_bend_amplitude",
+      "action_block": "sequential_bend_amplitude",
+      "component_name": "amplitude",
+      "g_ad": 0.10465669188934693,
+      "g_fd": 0.10465669193493453,
+      "autograd_gradient": 0.10465669188934693,
+      "finite_difference_gradient": 0.10465669193493453,
+      "abs_error": 4.558760313688737e-11,
+      "absolute_error": 4.558760313688737e-11,
+      "relative_error": 4.355918603392257e-10,
+      "sensitivity_category": "high",
+      "status": "pass",
+      "suspected_source": "release_relaxation_or_projection"
+    },
+    {
+      "index": 1,
+      "parameter_index": 1,
+      "parameter_name": "stage1/sequential_bend_amplitude",
+      "action_block": "sequential_bend_amplitude",
+      "component_name": "amplitude",
+      "g_ad": -0.10402238431682843,
+      "g_fd": -0.10402238435069931,
+      "autograd_gradient": -0.10402238431682843,
+      "finite_difference_gradient": -0.10402238435069931,
+      "abs_error": 3.3870878324293585e-11,
+      "absolute_error": 3.3870878324293585e-11,
+      "relative_error": 3.256114396503533e-10,
+      "sensitivity_category": "high",
+      "status": "pass",
+      "suspected_source": "release_relaxation_or_projection"
+    }
+  ],
+  "block_summary": [
+    {
+      "block": "sequential_bend_amplitude",
+      "num_checked": 2,
+      "num_pass": 2,
+      "num_near_zero_ok": 0,
+      "num_mismatch": 0,
+      "mean_abs_error": 3.9729240730590476e-11,
+      "max_abs_error": 4.558760313688737e-11,
+      "median_relative_error": 3.806016499947895e-10,
+      "suspected_source": "release_relaxation_or_projection"
+    }
+  ],
+  "mean_relative_error": 3.806016499947895e-10,
+  "max_relative_error": 4.355918603392257e-10,
+  "max_abs_error": 4.558760313688737e-11,
+  "median_abs_error": 3.9729240730590476e-11,
+  "max_relative_error_excluding_near_zero_ok": 4.355918603392257e-10,
+  "median_relative_error_excluding_near_zero_ok": 3.806016499947895e-10,
+  "warning_parameter_indices": []
+}

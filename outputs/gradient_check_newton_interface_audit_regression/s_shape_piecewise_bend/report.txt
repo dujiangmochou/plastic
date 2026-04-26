@@ -1,0 +1,26 @@
+Target: s_shape_piecewise_bend
+Num checks: 6
+Epsilon: 1e-05
+Dtype: float64
+Disable rotation: False
+Disable release: False
+Action mode: sequential_two_bend_amp_center_width
+Num pass: 6
+Num near_zero_ok: 0
+Num mismatch: 0
+Max abs error: 6.497167e-10
+Median abs error: 1.942122e-10
+Median relative error (excluding near_zero_ok): 1.286716e-10
+Near-zero gradients are classified as near_zero_ok when both autograd and finite-difference magnitudes are below 1.0e-07.
+
+Per-block summary:
+block=sequential_bend_amplitude checked=2 mismatch=0 mean_abs=1.942122e-10 source=release_relaxation_or_projection
+block=sequential_bend_center checked=2 mismatch=0 mean_abs=3.576872e-10 source=release_relaxation_or_projection
+block=sequential_bend_width checked=2 mismatch=0 mean_abs=1.888535e-10 source=release_relaxation_or_projection
+
+idx=2 name=stage0/sequential_bend_center block=sequential_bend_center status=pass sens=high ad=2.625289e+00 fd=2.625289e+00 abs=6.497167e-10 rel=2.474839e-10 src=release_relaxation_or_projection
+idx=1 name=stage1/sequential_bend_amplitude block=sequential_bend_amplitude status=pass sens=high ad=-1.745699e+00 fd=-1.745699e+00 abs=1.775358e-10 rel=1.016990e-10 src=release_relaxation_or_projection
+idx=3 name=stage1/sequential_bend_center block=sequential_bend_center status=pass sens=high ad=4.553628e+00 fd=4.553628e+00 abs=6.565770e-11 rel=1.441877e-11 src=release_relaxation_or_projection
+idx=4 name=stage0/sequential_bend_width block=sequential_bend_width status=pass sens=high ad=-5.324066e-01 fd=-5.324066e-01 abs=1.460566e-10 rel=2.743328e-10 src=release_relaxation_or_projection
+idx=5 name=stage1/sequential_bend_width block=sequential_bend_width status=pass sens=high ad=-1.488333e+00 fd=-1.488333e+00 abs=2.316505e-10 rel=1.556442e-10 src=release_relaxation_or_projection
+idx=0 name=stage0/sequential_bend_amplitude block=sequential_bend_amplitude status=pass sens=high ad=-2.199561e+00 fd=-2.199561e+00 abs=2.108886e-10 rel=9.587762e-11 src=release_relaxation_or_projection

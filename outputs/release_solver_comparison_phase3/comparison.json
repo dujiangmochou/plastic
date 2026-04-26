@@ -1,0 +1,24 @@
+[
+  {
+    "solver_name": "fallback_gradient_relaxation",
+    "status": "ok",
+    "centerline_rmse": 0.04094450920820236,
+    "orientation_error": 1.5514540672302246,
+    "pseudo_twist_error": 0.13991163671016693,
+    "energy_after_release": 2.3594319387143514e-08,
+    "release_energy_drop": 13.032182669887126,
+    "differentiable": true,
+    "notes": "Differentiable relaxation toward wrapper-side plastic rest state."
+  },
+  {
+    "solver_name": "newton_vbd_forward",
+    "status": "ok",
+    "centerline_rmse": 0.13279828429222107,
+    "orientation_error": 1.018270492553711,
+    "pseudo_twist_error": 0.8846498727798462,
+    "energy_after_release": 1.0093069076538086,
+    "release_energy_drop": 12.022875785827637,
+    "differentiable": false,
+    "notes": "Newton/VBD forward release approximates plastic curvature with joint_kappa_plastic only; stretch/shear plasticity remains wrapper-side."
+  }
+]
