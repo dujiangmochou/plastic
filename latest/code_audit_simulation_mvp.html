@@ -1,0 +1,1369 @@
+
+<!DOCTYPE html>
+
+
+<html lang="en" data-content_root="./" >
+
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+    <title>Simulation-Only Residual Shape Planning MVP Audit &#8212; Newton Physics</title>
+  
+  
+  
+  <script data-cfasync="false">
+    document.documentElement.dataset.mode = localStorage.getItem("mode") || "";
+    document.documentElement.dataset.theme = localStorage.getItem("theme") || "";
+  </script>
+  <!--
+    this give us a css class that will be invisible only if js is disabled
+  -->
+  <noscript>
+    <style>
+      .pst-js-only { display: none !important; }
+
+    </style>
+  </noscript>
+  
+  <!-- Loaded before other Sphinx assets -->
+  <link href="_static/styles/theme.css?digest=8878045cc6db502f8baf" rel="stylesheet" />
+<link href="_static/styles/pydata-sphinx-theme.css?digest=8878045cc6db502f8baf" rel="stylesheet" />
+
+    <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=8f2a1f02" />
+    <link rel="stylesheet" type="text/css" href="_static/copybutton.css?v=76b2166b" />
+    <link rel="stylesheet" type="text/css" href="_static/sphinx-design.min.css?v=95c83b7e" />
+    <link rel="stylesheet" type="text/css" href="_static/custom.css?v=b2b65678" />
+  
+  <!-- So that users can add custom icons -->
+  <script src="_static/scripts/fontawesome.js?digest=8878045cc6db502f8baf"></script>
+  <!-- Pre-loaded scripts that we'll load fully later -->
+  <link rel="preload" as="script" href="_static/scripts/bootstrap.js?digest=8878045cc6db502f8baf" />
+<link rel="preload" as="script" href="_static/scripts/pydata-sphinx-theme.js?digest=8878045cc6db502f8baf" />
+
+    <script src="_static/documentation_options.js?v=1c471e8e"></script>
+    <script src="_static/doctools.js?v=9bcbadda"></script>
+    <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
+    <script src="_static/clipboard.min.js?v=a7894cd8"></script>
+    <script src="_static/copybutton.js?v=f281be69"></script>
+    <script src="_static/design-tabs.js?v=f930bc37"></script>
+    <script crossorigin="anonymous" integrity="sha256-Ae2Vz/4ePdIu6ZyI/5ZGsYnb+m0JlOmKPjt6XZ9JJkA=" src="https://cdnjs.cloudflare.com/ajax/libs/require.js/2.3.4/require.min.js"></script>
+    <script>DOCUMENTATION_OPTIONS.pagename = 'code_audit_simulation_mvp';</script>
+    <script>
+        DOCUMENTATION_OPTIONS.theme_version = '0.16.1';
+        DOCUMENTATION_OPTIONS.theme_switcher_json_url = 'https://newton-physics.github.io/newton/switcher.json';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = 'dev';
+        DOCUMENTATION_OPTIONS.show_version_warning_banner =
+            false;
+        </script>
+    <link rel="index" title="Index" href="genindex.html" />
+    <link rel="search" title="Search" href="search.html" />
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <meta name="docsearch:language" content="en"/>
+  <meta name="docsearch:version" content="" />
+  </head>
+  
+  
+  <body data-bs-spy="scroll" data-bs-target=".bd-toc-nav" data-offset="180" data-bs-root-margin="0px 0px -60%" data-default-mode="">
+
+  
+  
+  <div id="pst-skip-link" class="skip-link d-print-none"><a href="#main-content">Skip to main content</a></div>
+  
+  <div id="pst-scroll-pixel-helper"></div>
+  
+  <button type="button" class="btn rounded-pill" id="pst-back-to-top">
+    <i class="fa-solid fa-arrow-up"></i>Back to top</button>
+
+  
+  <dialog id="pst-search-dialog">
+    
+<form class="bd-search d-flex align-items-center"
+      action="search.html"
+      method="get">
+  <i class="fa-solid fa-magnifying-glass"></i>
+  <input type="search"
+         class="form-control"
+         name="q"
+         placeholder="Search the docs ..."
+         aria-label="Search the docs ..."
+         autocomplete="off"
+         autocorrect="off"
+         autocapitalize="off"
+         spellcheck="false"/>
+  <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
+</form>
+  </dialog>
+
+  <div class="pst-async-banner-revealer d-none">
+  <aside id="bd-header-version-warning" class="d-none d-print-none" aria-label="Version warning"></aside>
+</div>
+
+  
+    <header class="bd-header navbar navbar-expand-lg bd-navbar d-print-none">
+<div class="bd-header__inner bd-page-width">
+  <button class="pst-navbar-icon sidebar-toggle primary-toggle" aria-label="Site navigation">
+    <span class="fa-solid fa-bars"></span>
+  </button>
+  
+  
+  <div class="col-lg-3 navbar-header-items__start">
+    
+      <div class="navbar-item">
+
+  
+    
+  
+
+<a class="navbar-brand logo" href="index.html">
+  
+  
+  
+  
+  
+    
+    
+      
+    
+    
+    <img src="_static/newton-logo-light.png" class="logo__image only-light" alt="Newton Physics Logo"/>
+    <img src="_static/newton-logo-dark.png" class="logo__image only-dark pst-js-only" alt="Newton Physics Logo"/>
+  
+  
+    <p class="title logo__title">Newton Physics <span style='font-size: 0.8em; color: #888;'>(1.1.0.dev0)</span></p>
+  
+</a></div>
+    
+  </div>
+  
+  <div class="col-lg-9 navbar-header-items">
+    
+    <div class="me-auto navbar-header-items__center">
+      
+        <div class="navbar-item">
+<nav>
+  <ul class="bd-navbar-elements navbar-nav">
+    
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="guide/overview.html">
+    Overview
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="guide/installation.html">
+    Installation
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="guide/visualization.html">
+    Visualization
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="guide/tutorials.html">
+    Tutorials
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="guide/development.html">
+    Development
+  </a>
+</li>
+
+            <li class="nav-item dropdown">
+                <button class="btn dropdown-toggle nav-item" type="button"
+                data-bs-toggle="dropdown" aria-expanded="false"
+                aria-controls="pst-nav-more-links">
+                    More
+                </button>
+                <ul id="pst-nav-more-links" class="dropdown-menu">
+                    
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="concepts/worlds.html">
+    Worlds
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="concepts/articulations.html">
+    Articulations
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="concepts/mass_inertia.html">
+    Mass and Inertia
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="concepts/sites.html">
+    Sites
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="concepts/sensors.html">
+    Sensors
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="concepts/conventions.html">
+    Conventions
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="concepts/usd_parsing.html">
+    USD Parsing
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="concepts/custom_attributes.html">
+    Custom Attributes
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="concepts/extended_attributes.html">
+    Extended Attributes
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="concepts/collisions.html">
+    Collisions and Contacts
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="api/newton.html">
+    newton
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="api/newton_geometry.html">
+    newton.geometry
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="api/newton_ik.html">
+    newton.ik
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="api/newton_math.html">
+    newton.math
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="api/newton_selection.html">
+    newton.selection
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="api/newton_sensors.html">
+    newton.sensors
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="api/newton_solvers.html">
+    newton.solvers
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="api/newton_usd.html">
+    newton.usd
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="api/newton_utils.html">
+    newton.utils
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="api/newton_viewer.html">
+    newton.viewer
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="faq.html">
+    FAQ
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="migration.html">
+    Migration Guide
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="integrations/index.html">
+    Integrations
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-external" href="https://github.com/newton-physics/newton">
+     GitHub
+  </a>
+</li>
+
+                </ul>
+            </li>
+            
+  </ul>
+</nav></div>
+      
+    </div>
+    
+    
+    <div class="navbar-header-items__end">
+      
+        <div class="navbar-item navbar-persistent--container">
+          
+
+<button class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+ <i class="fa-solid fa-magnifying-glass"></i>
+ <span class="search-button__default-text">Search</span>
+ <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+</button>
+        </div>
+      
+      
+        <div class="navbar-item">
+
+<button class="btn btn-sm nav-link pst-navbar-icon theme-switch-button pst-js-only" aria-label="Color mode" data-bs-title="Color mode"  data-bs-placement="bottom" data-bs-toggle="tooltip">
+  <i class="theme-switch fa-solid fa-sun                fa-lg" data-mode="light" title="Light"></i>
+  <i class="theme-switch fa-solid fa-moon               fa-lg" data-mode="dark"  title="Dark"></i>
+  <i class="theme-switch fa-solid fa-circle-half-stroke fa-lg" data-mode="auto"  title="System Settings"></i>
+</button></div>
+      
+        <div class="navbar-item">
+<div class="version-switcher__container dropdown pst-js-only">
+  <button id="pst-version-switcher-button-2"
+    type="button"
+    class="version-switcher__button btn btn-sm dropdown-toggle"
+    data-bs-toggle="dropdown"
+    aria-haspopup="listbox"
+    aria-controls="pst-version-switcher-list-2"
+    aria-label="Version switcher list"
+  >
+    Choose version  <!-- this text may get changed later by javascript -->
+    <span class="caret"></span>
+  </button>
+  <div id="pst-version-switcher-list-2"
+    class="version-switcher__menu dropdown-menu list-group-flush py-0"
+    role="listbox" aria-labelledby="pst-version-switcher-button-2">
+    <!-- dropdown will be populated by javascript on page load -->
+  </div>
+</div></div>
+      
+    </div>
+    
+  </div>
+  
+  
+    <div class="navbar-persistent--mobile">
+
+<button class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+ <i class="fa-solid fa-magnifying-glass"></i>
+ <span class="search-button__default-text">Search</span>
+ <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+</button>
+    </div>
+  
+
+  
+    <button class="pst-navbar-icon sidebar-toggle secondary-toggle" aria-label="On this page">
+      <span class="fa-solid fa-outdent"></span>
+    </button>
+  
+</div>
+
+    </header>
+  
+
+  <div class="bd-container">
+    <div class="bd-container__inner bd-page-width">
+      
+      
+      
+        
+      
+      <dialog id="pst-primary-sidebar-modal"></dialog>
+      <div id="pst-primary-sidebar" class="bd-sidebar-primary bd-sidebar hide-on-wide">
+        
+
+  
+  <div class="sidebar-header-items sidebar-primary__section">
+    
+    
+      <div class="sidebar-header-items__center">
+        
+          
+          
+            <div class="navbar-item">
+<nav>
+  <ul class="bd-navbar-elements navbar-nav">
+    
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="guide/overview.html">
+    Overview
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="guide/installation.html">
+    Installation
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="guide/visualization.html">
+    Visualization
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="guide/tutorials.html">
+    Tutorials
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="guide/development.html">
+    Development
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="concepts/worlds.html">
+    Worlds
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="concepts/articulations.html">
+    Articulations
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="concepts/mass_inertia.html">
+    Mass and Inertia
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="concepts/sites.html">
+    Sites
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="concepts/sensors.html">
+    Sensors
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="concepts/conventions.html">
+    Conventions
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="concepts/usd_parsing.html">
+    USD Parsing
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="concepts/custom_attributes.html">
+    Custom Attributes
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="concepts/extended_attributes.html">
+    Extended Attributes
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="concepts/collisions.html">
+    Collisions and Contacts
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="api/newton.html">
+    newton
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="api/newton_geometry.html">
+    newton.geometry
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="api/newton_ik.html">
+    newton.ik
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="api/newton_math.html">
+    newton.math
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="api/newton_selection.html">
+    newton.selection
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="api/newton_sensors.html">
+    newton.sensors
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="api/newton_solvers.html">
+    newton.solvers
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="api/newton_usd.html">
+    newton.usd
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="api/newton_utils.html">
+    newton.utils
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="api/newton_viewer.html">
+    newton.viewer
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="faq.html">
+    FAQ
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="migration.html">
+    Migration Guide
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="integrations/index.html">
+    Integrations
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-external" href="https://github.com/newton-physics/newton">
+     GitHub
+  </a>
+</li>
+
+  </ul>
+</nav></div>
+          
+        
+      </div>
+    
+    
+    
+      <div class="sidebar-header-items__end">
+        
+          <div class="navbar-item">
+
+<button class="btn btn-sm nav-link pst-navbar-icon theme-switch-button pst-js-only" aria-label="Color mode" data-bs-title="Color mode"  data-bs-placement="bottom" data-bs-toggle="tooltip">
+  <i class="theme-switch fa-solid fa-sun                fa-lg" data-mode="light" title="Light"></i>
+  <i class="theme-switch fa-solid fa-moon               fa-lg" data-mode="dark"  title="Dark"></i>
+  <i class="theme-switch fa-solid fa-circle-half-stroke fa-lg" data-mode="auto"  title="System Settings"></i>
+</button></div>
+        
+          <div class="navbar-item">
+<div class="version-switcher__container dropdown pst-js-only">
+  <button id="pst-version-switcher-button-3"
+    type="button"
+    class="version-switcher__button btn btn-sm dropdown-toggle"
+    data-bs-toggle="dropdown"
+    aria-haspopup="listbox"
+    aria-controls="pst-version-switcher-list-3"
+    aria-label="Version switcher list"
+  >
+    Choose version  <!-- this text may get changed later by javascript -->
+    <span class="caret"></span>
+  </button>
+  <div id="pst-version-switcher-list-3"
+    class="version-switcher__menu dropdown-menu list-group-flush py-0"
+    role="listbox" aria-labelledby="pst-version-switcher-button-3">
+    <!-- dropdown will be populated by javascript on page load -->
+  </div>
+</div></div>
+        
+      </div>
+    
+  </div>
+  
+  
+  <div class="sidebar-primary-items__end sidebar-primary__section">
+      <div class="sidebar-primary-item">
+<div id="ethical-ad-placement"
+      class="flat"
+      data-ea-publisher="readthedocs"
+      data-ea-type="readthedocs-sidebar"
+      data-ea-manual="true">
+</div></div>
+  </div>
+
+
+      </div>
+      
+      <main id="main-content" class="bd-main" role="main">
+        
+        
+          <div class="bd-content">
+            <div class="bd-article-container">
+              
+              <div class="bd-header-article d-print-none">
+<div class="header-article-items header-article__inner">
+  
+    <div class="header-article-items__start">
+      
+        <div class="header-article-item">
+
+<nav aria-label="Breadcrumb" class="d-print-none">
+  <ul class="bd-breadcrumbs">
+    
+    <li class="breadcrumb-item breadcrumb-home">
+      <a href="index.html" class="nav-link" aria-label="Home">
+        <i class="fa-solid fa-home"></i>
+      </a>
+    </li>
+    <li class="breadcrumb-item active" aria-current="page"><span class="ellipsis">Simulation-Only Residual Shape Planning MVP Audit</span></li>
+  </ul>
+</nav>
+</div>
+      
+    </div>
+  
+  
+</div>
+</div>
+              
+              
+              
+                
+<div id="searchbox"></div>
+                <article class="bd-article">
+                  
+  <section id="simulation-only-residual-shape-planning-mvp-audit">
+<h1>Simulation-Only Residual Shape Planning MVP Audit<a class="headerlink" href="#simulation-only-residual-shape-planning-mvp-audit" title="Link to this heading">#</a></h1>
+<section id="scope">
+<h2>Scope<a class="headerlink" href="#scope" title="Link to this heading">#</a></h2>
+<p>This audit summarizes the current Newton / VBD / cable support in this repo and
+maps it to the requested simulation-only residual-shape programming MVP for
+elastoplastic DLOs.</p>
+<p>The main question is not whether the repo has cable simulation support. It
+does. The key question is whether it already has the exact stack needed for:</p>
+<ol class="arabic simple">
+<li><p>differentiable gripper-action optimization,</p></li>
+<li><p>6D per-segment elastoplastic internal state,</p></li>
+<li><p>release-only residual-shape objectives, and</p></li>
+<li><p>experiment packaging around those pieces.</p></li>
+</ol>
+<p>The short answer is:</p>
+<ul class="simple">
+<li><p>Newton already provides a strong cable / rod simulation base.</p></li>
+<li><p>The repo already has VBD cable joints, differentiable solver paths, and
+bending-focused plasticity state.</p></li>
+<li><p>The requested MVP still needs a new planning layer and a new 6D
+strain/plastic-state abstraction on top of the existing solver interfaces.</p></li>
+</ul>
+</section>
+<section id="current-dlo-state-representation">
+<h2>1. Current DLO State Representation<a class="headerlink" href="#current-dlo-state-representation" title="Link to this heading">#</a></h2>
+<section id="existing-representation-in-newton">
+<h3>Existing representation in Newton<a class="headerlink" href="#existing-representation-in-newton" title="Link to this heading">#</a></h3>
+<p>The current rod / cable representation is rigid-body based, not particle-centerline
+based:</p>
+<ul class="simple">
+<li><p>A rod is built with <code class="docutils literal notranslate"><span class="pre">ModelBuilder.add_rod(...)</span></code>.</p></li>
+<li><p>Each rod segment is a capsule rigid body.</p></li>
+<li><p>Adjacent capsules are connected by <code class="docutils literal notranslate"><span class="pre">JointType.CABLE</span></code> joints.</p></li>
+</ul>
+<p>Relevant files:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">newton/_src/sim/builder.py</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">newton/_src/sim/state.py</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">newton/_src/solvers/vbd/solver_vbd.py</span></code></p></li>
+</ul>
+</section>
+<section id="runtime-state-layout">
+<h3>Runtime state layout<a class="headerlink" href="#runtime-state-layout" title="Link to this heading">#</a></h3>
+<p>For cable simulation, the dynamic configuration lives primarily in:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">State.body_q</span></code>: rigid transforms for each capsule body</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">State.body_qd</span></code>: rigid-body spatial velocities</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">Model.joint_target_ke</span></code>: per-DOF joint stiffness targets</p></li>
+<li><p>solver-owned persistent cable plasticity buffers such as:</p>
+<ul>
+<li><p><code class="docutils literal notranslate"><span class="pre">solver.joint_kappa_plastic_prev</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">solver.joint_kappa_plastic_next</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">solver.joint_kappa_elastic_effective</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">solver.joint_bending_plastic_measure_prev</span></code></p></li>
+</ul>
+</li>
+</ul>
+</section>
+<section id="important-implication">
+<h3>Important implication<a class="headerlink" href="#important-implication" title="Link to this heading">#</a></h3>
+<p>The repo does <strong>not</strong> currently expose a user-facing <code class="docutils literal notranslate"><span class="pre">DLOState</span></code> object with:</p>
+<ul class="simple">
+<li><p>centerline positions <code class="docutils literal notranslate"><span class="pre">[N,</span> <span class="pre">3]</span></code></p></li>
+<li><p>optional segment orientations</p></li>
+<li><p>per-segment 6D plastic strain <code class="docutils literal notranslate"><span class="pre">[N-1,</span> <span class="pre">6]</span></code></p></li>
+</ul>
+<p>That abstraction will need to be added for the MVP.</p>
+</section>
+</section>
+<section id="current-vbd-solver-step-interface">
+<h2>2. Current VBD Solver Step Interface<a class="headerlink" href="#current-vbd-solver-step-interface" title="Link to this heading">#</a></h2>
+<p>The main step entrypoint is:</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="n">solver</span><span class="o">.</span><span class="n">step</span><span class="p">(</span><span class="n">state_in</span><span class="p">,</span> <span class="n">state_out</span><span class="p">,</span> <span class="n">control</span><span class="p">,</span> <span class="n">contacts</span><span class="p">,</span> <span class="n">dt</span><span class="p">)</span>
+</pre></div>
+</div>
+<p>Defined in:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">newton/_src/solvers/vbd/solver_vbd.py</span></code></p></li>
+</ul>
+<p>The step structure is:</p>
+<ol class="arabic simple">
+<li><p>initialize rigid bodies / particles,</p></li>
+<li><p>iterate AVBD/VBD solves,</p></li>
+<li><p>finalize rigid bodies / particles,</p></li>
+<li><p>update persistent cable history such as friction/plastic state.</p></li>
+</ol>
+<p>This interface is already suitable as a low-level simulation kernel or wrapper
+backend.</p>
+</section>
+<section id="current-energy-registration-path">
+<h2>3. Current Energy Registration Path<a class="headerlink" href="#current-energy-registration-path" title="Link to this heading">#</a></h2>
+<p>Cable / rod stiffness is authored through <code class="docutils literal notranslate"><span class="pre">ModelBuilder.add_rod(...)</span></code>, which
+internally creates <code class="docutils literal notranslate"><span class="pre">JointType.CABLE</span></code> joints.</p>
+<p>The cable joint DOF layout is explicitly documented in:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">newton/_src/solvers/vbd/rigid_vbd_kernels.py</span></code></p></li>
+</ul>
+<p>Current layout:</p>
+<div class="highlight-text notranslate"><div class="highlight"><pre><span></span>[stretch, shear1, shear2, bend1, bend2, twist]
+</pre></div>
+</div>
+<p>Relevant registration path:</p>
+<ol class="arabic simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">ModelBuilder.add_rod(...)</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">ModelBuilder.add_rod_graph(...)</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">ModelBuilder.add_joint_cable(...)</span></code></p></li>
+<li><p>stiffness stored in <code class="docutils literal notranslate"><span class="pre">model.joint_target_ke</span></code></p></li>
+</ol>
+<p>For rods, <code class="docutils literal notranslate"><span class="pre">add_rod(...)</span></code> length-normalizes material-like stiffnesses into
+effective per-joint stiffnesses.</p>
+</section>
+<section id="existing-bending-twisting-stretching-shearing-support">
+<h2>4. Existing Bending / Twisting / Stretching / Shearing Support<a class="headerlink" href="#existing-bending-twisting-stretching-shearing-support" title="Link to this heading">#</a></h2>
+<section id="elastic-terms">
+<h3>Elastic terms<a class="headerlink" href="#elastic-terms" title="Link to this heading">#</a></h3>
+<p>Yes, the current cable joint already supports all requested elastic DOFs:</p>
+<ul class="simple">
+<li><p>stretch</p></li>
+<li><p>shear1</p></li>
+<li><p>shear2</p></li>
+<li><p>bend1</p></li>
+<li><p>bend2</p></li>
+<li><p>twist</p></li>
+</ul>
+<p>This is visible in:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">newton/_src/sim/builder.py</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">newton/_src/solvers/vbd/rigid_vbd_kernels.py</span></code></p></li>
+</ul>
+</section>
+<section id="plastic-terms">
+<h3>Plastic terms<a class="headerlink" href="#plastic-terms" title="Link to this heading">#</a></h3>
+<p>Plasticity support exists, but only partially matches the requested MVP.</p>
+<p>Current built-in plastic state is centered on cable curvature:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">joint_kappa_plastic_prev</span></code>: <code class="docutils literal notranslate"><span class="pre">wp.vec3</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">joint_kappa_elastic_effective</span></code>: <code class="docutils literal notranslate"><span class="pre">wp.vec3</span></code></p></li>
+</ul>
+<p>The current yield update path:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">update_cable_yield_state(...)</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">compute_cable_bending_return_mapping_anisotropic(...)</span></code></p></li>
+</ul>
+<p>Important limitation:</p>
+<ul class="simple">
+<li><p>current yield plasticity is bending-centric,</p></li>
+<li><p>anisotropic bending thresholds are supported,</p></li>
+<li><p>twist is kept elastic in the current return mapping,</p></li>
+<li><p>stretch and shear do not currently have corresponding plastic internal state.</p></li>
+</ul>
+<p>So:</p>
+<ul class="simple">
+<li><p>elastic stretch/shear/bend/twist already exist,</p></li>
+<li><p>full 6D elastoplastic internal state does <strong>not</strong> exist yet.</p></li>
+</ul>
+</section>
+</section>
+<section id="current-autograd-differentiable-rollout-support">
+<h2>5. Current Autograd / Differentiable Rollout Support<a class="headerlink" href="#current-autograd-differentiable-rollout-support" title="Link to this heading">#</a></h2>
+<section id="what-already-exists">
+<h3>What already exists<a class="headerlink" href="#what-already-exists" title="Link to this heading">#</a></h3>
+<p>Warp backward is enabled in VBD rigid kernels:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">newton/_src/solvers/vbd/rigid_vbd_kernels.py</span></code></p></li>
+</ul>
+<p>The repo also already contains differentiability diagnostics:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">scripts/diagnose_cable_runtime_gradients.py</span></code></p></li>
+</ul>
+<p>This script demonstrates:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">model.finalize(requires_grad=True)</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">state</span> <span class="pre">=</span> <span class="pre">model.state(requires_grad=True)</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">with</span> <span class="pre">wp.Tape():</span> <span class="pre">...</span> <span class="pre">solver.step(...)</span> <span class="pre">...</span> <span class="pre">tape.backward(loss)</span></code></p></li>
+</ul>
+<p>So the repo already supports differentiable rollouts through Warp tape for at
+least some cable runtime parameters and state paths.</p>
+</section>
+<section id="what-does-not-exist-yet">
+<h3>What does not exist yet<a class="headerlink" href="#what-does-not-exist-yet" title="Link to this heading">#</a></h3>
+<p>The current sim2sim workflow in <code class="docutils literal notranslate"><span class="pre">experiments/sim2sim/dlo_sim2sim.py</span></code> does <strong>not</strong>
+use action optimization over a release-shape objective. It is a parameter
+identification workflow and currently defaults to finite-difference gradients for
+optimization.</p>
+</section>
+</section>
+<section id="existing-plasticity-state">
+<h2>6. Existing Plasticity State<a class="headerlink" href="#existing-plasticity-state" title="Link to this heading">#</a></h2>
+<p>Current persistent solver-side state includes:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">joint_kappa_plastic_prev</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">joint_kappa_plastic_next</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">joint_bending_plastic_measure_prev</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">joint_bending_plastic_measure_next</span></code></p></li>
+<li><p>per-axis bending plastic measures</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">joint_yield_bend</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">joint_plastic_flow_rate</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">joint_yield_bend_hardening</span></code></p></li>
+</ul>
+<p>There is also a public helper:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">solver.set_joint_plastic_curvature(...)</span></code></p></li>
+</ul>
+<p>Examples using this:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">newton/examples/cable/example_rope_plasticity_simple.py</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">newton/examples/cable/example_franka_rope_plasticity.py</span></code></p></li>
+</ul>
+<section id="gap-vs-requested-mvp">
+<h3>Gap vs requested MVP<a class="headerlink" href="#gap-vs-requested-mvp" title="Link to this heading">#</a></h3>
+<p>Requested MVP plastic state:</p>
+<ul class="simple">
+<li><p>per-segment <code class="docutils literal notranslate"><span class="pre">[kappa_1,</span> <span class="pre">kappa_2,</span> <span class="pre">tau,</span> <span class="pre">stretch,</span> <span class="pre">shear_1,</span> <span class="pre">shear_2]</span></code></p></li>
+</ul>
+<p>Current built-in plastic state:</p>
+<ul class="simple">
+<li><p>solver-owned <code class="docutils literal notranslate"><span class="pre">wp.vec3</span></code> curvature-like state, mainly for bending</p></li>
+</ul>
+<p>This is the single biggest functionality gap.</p>
+</section>
+</section>
+<section id="existing-trajectory-saving-visualization-video-export">
+<h2>7. Existing Trajectory Saving / Visualization / Video Export<a class="headerlink" href="#existing-trajectory-saving-visualization-video-export" title="Link to this heading">#</a></h2>
+<section id="existing-trajectory-and-metric-export">
+<h3>Existing trajectory and metric export<a class="headerlink" href="#existing-trajectory-and-metric-export" title="Link to this heading">#</a></h3>
+<p>The sim2sim experiment stack already saves:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">metrics.json</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">summary.json</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">trajectories.npz</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">loss_curve.png</span></code></p></li>
+<li><p>other matplotlib plots</p></li>
+</ul>
+<p>Relevant file:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">experiments/sim2sim/dlo_sim2sim.py</span></code></p></li>
+</ul>
+</section>
+<section id="existing-recording-playback">
+<h3>Existing recording / playback<a class="headerlink" href="#existing-recording-playback" title="Link to this heading">#</a></h3>
+<p>The repo already has:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">newton.viewer.ViewerFile</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">newton/examples/basic/example_recording.py</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">newton/examples/basic/example_replay_viewer.py</span></code></p></li>
+</ul>
+<p>This supports simulation recording and replay, but not an out-of-the-box
+<code class="docutils literal notranslate"><span class="pre">rollout.mp4</span></code> export path for the requested MVP.</p>
+</section>
+<section id="existing-viewer-stack">
+<h3>Existing viewer stack<a class="headerlink" href="#existing-viewer-stack" title="Link to this heading">#</a></h3>
+<p>Available viewer backends include:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">ViewerGL</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">ViewerUSD</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">ViewerRerun</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">ViewerViser</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">ViewerFile</span></code></p></li>
+</ul>
+</section>
+<section id="gap">
+<h3>Gap<a class="headerlink" href="#gap" title="Link to this heading">#</a></h3>
+<p>There is no existing dedicated script that produces:</p>
+<ul class="simple">
+<li><p>target vs release overlay PNG</p></li>
+<li><p>optimization loss curve PNG for residual-shape planning</p></li>
+<li><p>rollout MP4 for this new planner</p></li>
+</ul>
+</section>
+</section>
+<section id="reusable-modules">
+<h2>8. Reusable Modules<a class="headerlink" href="#reusable-modules" title="Link to this heading">#</a></h2>
+<p>The following parts are directly reusable or strongly reusable.</p>
+<section id="geometry-cable-construction">
+<h3>Geometry / cable construction<a class="headerlink" href="#geometry-cable-construction" title="Link to this heading">#</a></h3>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">newton.utils.create_straight_cable_points(...)</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">newton.utils.create_parallel_transport_cable_quaternions(...)</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">newton.utils.create_straight_cable_points_and_quaternions(...)</span></code></p></li>
+</ul>
+</section>
+<section id="cable-simulation-core">
+<h3>Cable simulation core<a class="headerlink" href="#cable-simulation-core" title="Link to this heading">#</a></h3>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">ModelBuilder.add_rod(...)</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">JointType.CABLE</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">SolverVBD.step(...)</span></code></p></li>
+</ul>
+</section>
+<section id="existing-cable-stiffness-plasticity-authoring">
+<h3>Existing cable stiffness/plasticity authoring<a class="headerlink" href="#existing-cable-stiffness-plasticity-authoring" title="Link to this heading">#</a></h3>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">SolverVBD.register_custom_attributes(...)</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">solver.set_cable_yield_plasticity_parameters(...)</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">solver.set_cable_plastic_flow_rate(...)</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">solver.set_cable_yield_bend_hardening(...)</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">solver.set_joint_plastic_curvature(...)</span></code></p></li>
+</ul>
+</section>
+<section id="differentiable-simulation-examples">
+<h3>Differentiable simulation examples<a class="headerlink" href="#differentiable-simulation-examples" title="Link to this heading">#</a></h3>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">scripts/diagnose_cable_runtime_gradients.py</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">newton/examples/diffsim/*</span></code></p></li>
+</ul>
+</section>
+<section id="experiment-packaging-patterns">
+<h3>Experiment packaging patterns<a class="headerlink" href="#experiment-packaging-patterns" title="Link to this heading">#</a></h3>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">experiments/sim2sim/dlo_sim2sim.py</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">scripts/run_sim2sim_dlo.py</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">scripts/run_sim2sim_dlo_plasticity.py</span></code></p></li>
+</ul>
+</section>
+<section id="plotting-metrics-patterns">
+<h3>Plotting / metrics patterns<a class="headerlink" href="#plotting-metrics-patterns" title="Link to this heading">#</a></h3>
+<ul class="simple">
+<li><p>existing matplotlib artifact generation in <code class="docutils literal notranslate"><span class="pre">experiments/sim2sim/dlo_sim2sim.py</span></code></p></li>
+</ul>
+</section>
+</section>
+<section id="missing-modules-for-the-requested-mvp">
+<h2>9. Missing Modules for the Requested MVP<a class="headerlink" href="#missing-modules-for-the-requested-mvp" title="Link to this heading">#</a></h2>
+<p>The following pieces are not present and need to be added.</p>
+<section id="state-and-strain-abstraction">
+<h3>State and strain abstraction<a class="headerlink" href="#state-and-strain-abstraction" title="Link to this heading">#</a></h3>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">DLOState</span></code> with centerline positions and per-segment 6D plastic strain</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">compute_dlo_strain(...)</span> <span class="pre">-&gt;</span> <span class="pre">[N-1,</span> <span class="pre">6]</span></code></p></li>
+</ul>
+</section>
+<section id="d-elastoplastic-material-model">
+<h3>6D elastoplastic material model<a class="headerlink" href="#d-elastoplastic-material-model" title="Link to this heading">#</a></h3>
+<ul class="simple">
+<li><p>elastoplastic energy over all six strain components</p></li>
+<li><p>smooth differentiable plastic update over all six strain components</p></li>
+<li><p>modes for <code class="docutils literal notranslate"><span class="pre">full</span></code>, <code class="docutils literal notranslate"><span class="pre">elastic_only</span></code>, <code class="docutils literal notranslate"><span class="pre">bending_only</span></code></p></li>
+</ul>
+</section>
+<section id="release-objective-planning-layer">
+<h3>Release-objective planning layer<a class="headerlink" href="#release-objective-planning-layer" title="Link to this heading">#</a></h3>
+<ul class="simple">
+<li><p>abstract differentiable gripper action parameterization</p></li>
+<li><p>manipulation rollout that updates plastic state</p></li>
+<li><p>release relaxation stage with plastic frozen by default</p></li>
+<li><p>residual-shape loss on released shape</p></li>
+<li><p>action optimizer over release objective</p></li>
+</ul>
+</section>
+<section id="baselines-ablations">
+<h3>Baselines / ablations<a class="headerlink" href="#baselines-ablations" title="Link to this heading">#</a></h3>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">elastic_only</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">bending_plastic_only</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">no_release_objective</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">random_shooting</span></code></p></li>
+</ul>
+</section>
+<section id="experiment-entrypoints">
+<h3>Experiment entrypoints<a class="headerlink" href="#experiment-entrypoints" title="Link to this heading">#</a></h3>
+<ul class="simple">
+<li><p>residual-shape planning runner</p></li>
+<li><p>gradient check runner</p></li>
+<li><p>batch script</p></li>
+<li><p>summary script</p></li>
+</ul>
+</section>
+</section>
+<section id="suggested-integration-points">
+<h2>10. Suggested Integration Points<a class="headerlink" href="#suggested-integration-points" title="Link to this heading">#</a></h2>
+<section id="recommended-approach">
+<h3>Recommended approach<a class="headerlink" href="#recommended-approach" title="Link to this heading">#</a></h3>
+<p>Use existing Newton cable conventions and interfaces where they are already
+strong, but add a new planning stack above them rather than trying to force the
+current built-in bending-only plastic state to represent the requested 6D model.</p>
+</section>
+<section id="concrete-integration-points">
+<h3>Concrete integration points<a class="headerlink" href="#concrete-integration-points" title="Link to this heading">#</a></h3>
+<ol class="arabic simple">
+<li><p>Use Newton cable conventions as the canonical DOF order:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">[stretch,</span> <span class="pre">shear1,</span> <span class="pre">shear2,</span> <span class="pre">bend1,</span> <span class="pre">bend2,</span> <span class="pre">twist]</span></code></p></li>
+</ul>
+</li>
+<li><p>Reuse current cable construction utilities:</p>
+<ul class="simple">
+<li><p>for initial geometry</p></li>
+<li><p>for length / segment bookkeeping</p></li>
+</ul>
+</li>
+<li><p>Keep a new planner-facing <code class="docutils literal notranslate"><span class="pre">DLOState</span></code> separate from <code class="docutils literal notranslate"><span class="pre">newton.State</span></code>.</p></li>
+<li><p>Add a wrapper layer that can:</p>
+<ul class="simple">
+<li><p>initialize from Newton-style straight rods,</p></li>
+<li><p>preserve Newton naming / stiffness semantics,</p></li>
+<li><p>optionally use Newton solver objects where helpful,</p></li>
+<li><p>but expose a planner-friendly centerline and plastic state API.</p></li>
+</ul>
+</li>
+<li><p>Reuse existing experiment output patterns:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">metrics.json</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">.npz</span></code> trajectory dumps</p></li>
+<li><p>matplotlib plot generation</p></li>
+</ul>
+</li>
+<li><p>Reuse Warp differentiability patterns from:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">scripts/diagnose_cable_runtime_gradients.py</span></code></p></li>
+</ul>
+</li>
+</ol>
+</section>
+</section>
+<section id="risks-and-assumptions">
+<h2>11. Risks and Assumptions<a class="headerlink" href="#risks-and-assumptions" title="Link to this heading">#</a></h2>
+<section id="risk-1-built-in-plasticity-does-not-cover-the-requested-6d-model">
+<h3>Risk 1: Built-in plasticity does not cover the requested 6D model<a class="headerlink" href="#risk-1-built-in-plasticity-does-not-cover-the-requested-6d-model" title="Link to this heading">#</a></h3>
+<p>The current solver-side plastic update is not a drop-in match for:</p>
+<ul class="simple">
+<li><p>twist plasticity,</p></li>
+<li><p>stretch plasticity,</p></li>
+<li><p>shear plasticity,</p></li>
+<li><p>explicit per-segment 6D plastic rest state.</p></li>
+</ul>
+<p>This means the MVP must either:</p>
+<ul class="simple">
+<li><p>extend the solver deeply, or</p></li>
+<li><p>implement a planning-side 6D elastoplastic abstraction above the current
+solver layer.</p></li>
+</ul>
+</section>
+<section id="risk-2-full-end-to-end-action-optimization-through-raw-newton-vbd-may-be-too">
+<h3>Risk 2: Full end-to-end action optimization through raw Newton VBD may be too<a class="headerlink" href="#risk-2-full-end-to-end-action-optimization-through-raw-newton-vbd-may-be-too" title="Link to this heading">#</a></h3>
+<p>heavy for an MVP</p>
+<p>The repo proves differentiability for some runtime parameter paths, but it does
+not already provide a packaged residual-shape action-optimization loop with
+release relaxation. A direct deep modification of the VBD internals would be
+higher risk than an outer planning layer.</p>
+</section>
+<section id="risk-3-video-export-is-not-guaranteed-by-the-current-default-runtime">
+<h3>Risk 3: Video export is not guaranteed by the current default runtime<a class="headerlink" href="#risk-3-video-export-is-not-guaranteed-by-the-current-default-runtime" title="Link to this heading">#</a></h3>
+<p>The repo has recording support and plotting patterns, but MP4 export depends on
+encoder availability in the runtime environment.</p>
+</section>
+<section id="risk-4-gauge-freedom-during-release">
+<h3>Risk 4: Gauge freedom during release<a class="headerlink" href="#risk-4-gauge-freedom-during-release" title="Link to this heading">#</a></h3>
+<p>A free DLO release objective has rigid translation / rotation ambiguity unless:</p>
+<ul class="simple">
+<li><p>part of the DLO is anchored, or</p></li>
+<li><p>the loss aligns shapes before comparison, or</p></li>
+<li><p>release normalization is added.</p></li>
+</ul>
+<p>The MVP must choose one of these explicitly.</p>
+</section>
+<section id="assumption-1">
+<h3>Assumption 1<a class="headerlink" href="#assumption-1" title="Link to this heading">#</a></h3>
+<p>For the MVP, the most important success criterion is the residual-shape planning
+closed loop:</p>
+<ul class="simple">
+<li><p>manipulate,</p></li>
+<li><p>update plastic state,</p></li>
+<li><p>release,</p></li>
+<li><p>relax,</p></li>
+<li><p>compare released shape to target,</p></li>
+<li><p>optimize action parameters.</p></li>
+</ul>
+</section>
+<section id="assumption-2">
+<h3>Assumption 2<a class="headerlink" href="#assumption-2" title="Link to this heading">#</a></h3>
+<p>It is acceptable for the MVP to be simulation-only and abstract the grippers as
+differentiable waypoint constraints rather than full robot manipulation.</p>
+</section>
+<section id="assumption-3">
+<h3>Assumption 3<a class="headerlink" href="#assumption-3" title="Link to this heading">#</a></h3>
+<p>The current Newton cable conventions should be preserved where possible so that
+future migration from the MVP layer to deeper solver integration stays easy.</p>
+</section>
+</section>
+</section>
+
+
+                </article>
+              
+              
+              
+              
+              
+            </div>
+            
+            
+              
+                <dialog id="pst-secondary-sidebar-modal"></dialog>
+                <div id="pst-secondary-sidebar" class="bd-sidebar-secondary bd-toc"><div class="sidebar-secondary-items sidebar-secondary__inner">
+
+
+  <div class="sidebar-secondary-item">
+<div
+    id="pst-page-navigation-heading-2"
+    class="page-toc tocsection onthispage">
+    <i class="fa-solid fa-list"></i> On this page
+  </div>
+  <nav class="bd-toc-nav page-toc" aria-labelledby="pst-page-navigation-heading-2">
+    <ul class="visible nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#scope">Scope</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#current-dlo-state-representation">1. Current DLO State Representation</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#existing-representation-in-newton">Existing representation in Newton</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#runtime-state-layout">Runtime state layout</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#important-implication">Important implication</a></li>
+</ul>
+</li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#current-vbd-solver-step-interface">2. Current VBD Solver Step Interface</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#current-energy-registration-path">3. Current Energy Registration Path</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#existing-bending-twisting-stretching-shearing-support">4. Existing Bending / Twisting / Stretching / Shearing Support</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#elastic-terms">Elastic terms</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#plastic-terms">Plastic terms</a></li>
+</ul>
+</li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#current-autograd-differentiable-rollout-support">5. Current Autograd / Differentiable Rollout Support</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#what-already-exists">What already exists</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#what-does-not-exist-yet">What does not exist yet</a></li>
+</ul>
+</li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#existing-plasticity-state">6. Existing Plasticity State</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#gap-vs-requested-mvp">Gap vs requested MVP</a></li>
+</ul>
+</li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#existing-trajectory-saving-visualization-video-export">7. Existing Trajectory Saving / Visualization / Video Export</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#existing-trajectory-and-metric-export">Existing trajectory and metric export</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#existing-recording-playback">Existing recording / playback</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#existing-viewer-stack">Existing viewer stack</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#gap">Gap</a></li>
+</ul>
+</li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#reusable-modules">8. Reusable Modules</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#geometry-cable-construction">Geometry / cable construction</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#cable-simulation-core">Cable simulation core</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#existing-cable-stiffness-plasticity-authoring">Existing cable stiffness/plasticity authoring</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#differentiable-simulation-examples">Differentiable simulation examples</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#experiment-packaging-patterns">Experiment packaging patterns</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#plotting-metrics-patterns">Plotting / metrics patterns</a></li>
+</ul>
+</li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#missing-modules-for-the-requested-mvp">9. Missing Modules for the Requested MVP</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#state-and-strain-abstraction">State and strain abstraction</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#d-elastoplastic-material-model">6D elastoplastic material model</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#release-objective-planning-layer">Release-objective planning layer</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#baselines-ablations">Baselines / ablations</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#experiment-entrypoints">Experiment entrypoints</a></li>
+</ul>
+</li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#suggested-integration-points">10. Suggested Integration Points</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#recommended-approach">Recommended approach</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#concrete-integration-points">Concrete integration points</a></li>
+</ul>
+</li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#risks-and-assumptions">11. Risks and Assumptions</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#risk-1-built-in-plasticity-does-not-cover-the-requested-6d-model">Risk 1: Built-in plasticity does not cover the requested 6D model</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#risk-2-full-end-to-end-action-optimization-through-raw-newton-vbd-may-be-too">Risk 2: Full end-to-end action optimization through raw Newton VBD may be too</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#risk-3-video-export-is-not-guaranteed-by-the-current-default-runtime">Risk 3: Video export is not guaranteed by the current default runtime</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#risk-4-gauge-freedom-during-release">Risk 4: Gauge freedom during release</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#assumption-1">Assumption 1</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#assumption-2">Assumption 2</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#assumption-3">Assumption 3</a></li>
+</ul>
+</li>
+</ul>
+  </nav></div>
+
+</div></div>
+              
+            
+          </div>
+          <footer class="bd-footer-content">
+            
+          </footer>
+        
+      </main>
+    </div>
+  </div>
+  
+  <!-- Scripts loaded after <body> so the DOM is not blocked -->
+  <script defer src="_static/scripts/bootstrap.js?digest=8878045cc6db502f8baf"></script>
+<script defer src="_static/scripts/pydata-sphinx-theme.js?digest=8878045cc6db502f8baf"></script>
+
+  <footer class="bd-footer">
+<div class="bd-footer__inner bd-page-width">
+  
+    <div class="footer-items__start">
+      
+        <div class="footer-item">
+
+  <p class="copyright">
+    
+      © Copyright 2026, The Newton Developers. Documentation licensed under CC-BY-4.0.
+      <br/>
+    
+  </p>
+</div>
+      
+    </div>
+  
+  
+  
+    <div class="footer-items__end">
+      
+        <div class="footer-item">
+<p class="theme-version">
+  <!-- # L10n: Setting the PST URL as an argument as this does not need to be localized -->
+  Built with the <a href="https://pydata-sphinx-theme.readthedocs.io/en/stable/index.html">PyData Sphinx Theme</a> 0.16.1.
+</p></div>
+      
+    </div>
+  
+</div>
+
+  </footer>
+  </body>
+</html>

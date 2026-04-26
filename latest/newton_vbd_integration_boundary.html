@@ -1,0 +1,1060 @@
+
+<!DOCTYPE html>
+
+
+<html lang="en" data-content_root="./" >
+
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+    <title>Newton/VBD Integration Boundary &#8212; Newton Physics</title>
+  
+  
+  
+  <script data-cfasync="false">
+    document.documentElement.dataset.mode = localStorage.getItem("mode") || "";
+    document.documentElement.dataset.theme = localStorage.getItem("theme") || "";
+  </script>
+  <!--
+    this give us a css class that will be invisible only if js is disabled
+  -->
+  <noscript>
+    <style>
+      .pst-js-only { display: none !important; }
+
+    </style>
+  </noscript>
+  
+  <!-- Loaded before other Sphinx assets -->
+  <link href="_static/styles/theme.css?digest=8878045cc6db502f8baf" rel="stylesheet" />
+<link href="_static/styles/pydata-sphinx-theme.css?digest=8878045cc6db502f8baf" rel="stylesheet" />
+
+    <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=8f2a1f02" />
+    <link rel="stylesheet" type="text/css" href="_static/copybutton.css?v=76b2166b" />
+    <link rel="stylesheet" type="text/css" href="_static/sphinx-design.min.css?v=95c83b7e" />
+    <link rel="stylesheet" type="text/css" href="_static/custom.css?v=b2b65678" />
+  
+  <!-- So that users can add custom icons -->
+  <script src="_static/scripts/fontawesome.js?digest=8878045cc6db502f8baf"></script>
+  <!-- Pre-loaded scripts that we'll load fully later -->
+  <link rel="preload" as="script" href="_static/scripts/bootstrap.js?digest=8878045cc6db502f8baf" />
+<link rel="preload" as="script" href="_static/scripts/pydata-sphinx-theme.js?digest=8878045cc6db502f8baf" />
+
+    <script src="_static/documentation_options.js?v=1c471e8e"></script>
+    <script src="_static/doctools.js?v=9bcbadda"></script>
+    <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
+    <script src="_static/clipboard.min.js?v=a7894cd8"></script>
+    <script src="_static/copybutton.js?v=f281be69"></script>
+    <script src="_static/design-tabs.js?v=f930bc37"></script>
+    <script crossorigin="anonymous" integrity="sha256-Ae2Vz/4ePdIu6ZyI/5ZGsYnb+m0JlOmKPjt6XZ9JJkA=" src="https://cdnjs.cloudflare.com/ajax/libs/require.js/2.3.4/require.min.js"></script>
+    <script>DOCUMENTATION_OPTIONS.pagename = 'newton_vbd_integration_boundary';</script>
+    <script>
+        DOCUMENTATION_OPTIONS.theme_version = '0.16.1';
+        DOCUMENTATION_OPTIONS.theme_switcher_json_url = 'https://newton-physics.github.io/newton/switcher.json';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = 'dev';
+        DOCUMENTATION_OPTIONS.show_version_warning_banner =
+            false;
+        </script>
+    <link rel="index" title="Index" href="genindex.html" />
+    <link rel="search" title="Search" href="search.html" />
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <meta name="docsearch:language" content="en"/>
+  <meta name="docsearch:version" content="" />
+  </head>
+  
+  
+  <body data-bs-spy="scroll" data-bs-target=".bd-toc-nav" data-offset="180" data-bs-root-margin="0px 0px -60%" data-default-mode="">
+
+  
+  
+  <div id="pst-skip-link" class="skip-link d-print-none"><a href="#main-content">Skip to main content</a></div>
+  
+  <div id="pst-scroll-pixel-helper"></div>
+  
+  <button type="button" class="btn rounded-pill" id="pst-back-to-top">
+    <i class="fa-solid fa-arrow-up"></i>Back to top</button>
+
+  
+  <dialog id="pst-search-dialog">
+    
+<form class="bd-search d-flex align-items-center"
+      action="search.html"
+      method="get">
+  <i class="fa-solid fa-magnifying-glass"></i>
+  <input type="search"
+         class="form-control"
+         name="q"
+         placeholder="Search the docs ..."
+         aria-label="Search the docs ..."
+         autocomplete="off"
+         autocorrect="off"
+         autocapitalize="off"
+         spellcheck="false"/>
+  <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
+</form>
+  </dialog>
+
+  <div class="pst-async-banner-revealer d-none">
+  <aside id="bd-header-version-warning" class="d-none d-print-none" aria-label="Version warning"></aside>
+</div>
+
+  
+    <header class="bd-header navbar navbar-expand-lg bd-navbar d-print-none">
+<div class="bd-header__inner bd-page-width">
+  <button class="pst-navbar-icon sidebar-toggle primary-toggle" aria-label="Site navigation">
+    <span class="fa-solid fa-bars"></span>
+  </button>
+  
+  
+  <div class="col-lg-3 navbar-header-items__start">
+    
+      <div class="navbar-item">
+
+  
+    
+  
+
+<a class="navbar-brand logo" href="index.html">
+  
+  
+  
+  
+  
+    
+    
+      
+    
+    
+    <img src="_static/newton-logo-light.png" class="logo__image only-light" alt="Newton Physics Logo"/>
+    <img src="_static/newton-logo-dark.png" class="logo__image only-dark pst-js-only" alt="Newton Physics Logo"/>
+  
+  
+    <p class="title logo__title">Newton Physics <span style='font-size: 0.8em; color: #888;'>(1.1.0.dev0)</span></p>
+  
+</a></div>
+    
+  </div>
+  
+  <div class="col-lg-9 navbar-header-items">
+    
+    <div class="me-auto navbar-header-items__center">
+      
+        <div class="navbar-item">
+<nav>
+  <ul class="bd-navbar-elements navbar-nav">
+    
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="guide/overview.html">
+    Overview
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="guide/installation.html">
+    Installation
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="guide/visualization.html">
+    Visualization
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="guide/tutorials.html">
+    Tutorials
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="guide/development.html">
+    Development
+  </a>
+</li>
+
+            <li class="nav-item dropdown">
+                <button class="btn dropdown-toggle nav-item" type="button"
+                data-bs-toggle="dropdown" aria-expanded="false"
+                aria-controls="pst-nav-more-links">
+                    More
+                </button>
+                <ul id="pst-nav-more-links" class="dropdown-menu">
+                    
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="concepts/worlds.html">
+    Worlds
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="concepts/articulations.html">
+    Articulations
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="concepts/mass_inertia.html">
+    Mass and Inertia
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="concepts/sites.html">
+    Sites
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="concepts/sensors.html">
+    Sensors
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="concepts/conventions.html">
+    Conventions
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="concepts/usd_parsing.html">
+    USD Parsing
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="concepts/custom_attributes.html">
+    Custom Attributes
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="concepts/extended_attributes.html">
+    Extended Attributes
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="concepts/collisions.html">
+    Collisions and Contacts
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="api/newton.html">
+    newton
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="api/newton_geometry.html">
+    newton.geometry
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="api/newton_ik.html">
+    newton.ik
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="api/newton_math.html">
+    newton.math
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="api/newton_selection.html">
+    newton.selection
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="api/newton_sensors.html">
+    newton.sensors
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="api/newton_solvers.html">
+    newton.solvers
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="api/newton_usd.html">
+    newton.usd
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="api/newton_utils.html">
+    newton.utils
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="api/newton_viewer.html">
+    newton.viewer
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="faq.html">
+    FAQ
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="migration.html">
+    Migration Guide
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="integrations/index.html">
+    Integrations
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-external" href="https://github.com/newton-physics/newton">
+     GitHub
+  </a>
+</li>
+
+                </ul>
+            </li>
+            
+  </ul>
+</nav></div>
+      
+    </div>
+    
+    
+    <div class="navbar-header-items__end">
+      
+        <div class="navbar-item navbar-persistent--container">
+          
+
+<button class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+ <i class="fa-solid fa-magnifying-glass"></i>
+ <span class="search-button__default-text">Search</span>
+ <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+</button>
+        </div>
+      
+      
+        <div class="navbar-item">
+
+<button class="btn btn-sm nav-link pst-navbar-icon theme-switch-button pst-js-only" aria-label="Color mode" data-bs-title="Color mode"  data-bs-placement="bottom" data-bs-toggle="tooltip">
+  <i class="theme-switch fa-solid fa-sun                fa-lg" data-mode="light" title="Light"></i>
+  <i class="theme-switch fa-solid fa-moon               fa-lg" data-mode="dark"  title="Dark"></i>
+  <i class="theme-switch fa-solid fa-circle-half-stroke fa-lg" data-mode="auto"  title="System Settings"></i>
+</button></div>
+      
+        <div class="navbar-item">
+<div class="version-switcher__container dropdown pst-js-only">
+  <button id="pst-version-switcher-button-2"
+    type="button"
+    class="version-switcher__button btn btn-sm dropdown-toggle"
+    data-bs-toggle="dropdown"
+    aria-haspopup="listbox"
+    aria-controls="pst-version-switcher-list-2"
+    aria-label="Version switcher list"
+  >
+    Choose version  <!-- this text may get changed later by javascript -->
+    <span class="caret"></span>
+  </button>
+  <div id="pst-version-switcher-list-2"
+    class="version-switcher__menu dropdown-menu list-group-flush py-0"
+    role="listbox" aria-labelledby="pst-version-switcher-button-2">
+    <!-- dropdown will be populated by javascript on page load -->
+  </div>
+</div></div>
+      
+    </div>
+    
+  </div>
+  
+  
+    <div class="navbar-persistent--mobile">
+
+<button class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+ <i class="fa-solid fa-magnifying-glass"></i>
+ <span class="search-button__default-text">Search</span>
+ <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+</button>
+    </div>
+  
+
+  
+    <button class="pst-navbar-icon sidebar-toggle secondary-toggle" aria-label="On this page">
+      <span class="fa-solid fa-outdent"></span>
+    </button>
+  
+</div>
+
+    </header>
+  
+
+  <div class="bd-container">
+    <div class="bd-container__inner bd-page-width">
+      
+      
+      
+        
+      
+      <dialog id="pst-primary-sidebar-modal"></dialog>
+      <div id="pst-primary-sidebar" class="bd-sidebar-primary bd-sidebar hide-on-wide">
+        
+
+  
+  <div class="sidebar-header-items sidebar-primary__section">
+    
+    
+      <div class="sidebar-header-items__center">
+        
+          
+          
+            <div class="navbar-item">
+<nav>
+  <ul class="bd-navbar-elements navbar-nav">
+    
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="guide/overview.html">
+    Overview
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="guide/installation.html">
+    Installation
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="guide/visualization.html">
+    Visualization
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="guide/tutorials.html">
+    Tutorials
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="guide/development.html">
+    Development
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="concepts/worlds.html">
+    Worlds
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="concepts/articulations.html">
+    Articulations
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="concepts/mass_inertia.html">
+    Mass and Inertia
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="concepts/sites.html">
+    Sites
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="concepts/sensors.html">
+    Sensors
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="concepts/conventions.html">
+    Conventions
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="concepts/usd_parsing.html">
+    USD Parsing
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="concepts/custom_attributes.html">
+    Custom Attributes
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="concepts/extended_attributes.html">
+    Extended Attributes
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="concepts/collisions.html">
+    Collisions and Contacts
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="api/newton.html">
+    newton
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="api/newton_geometry.html">
+    newton.geometry
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="api/newton_ik.html">
+    newton.ik
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="api/newton_math.html">
+    newton.math
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="api/newton_selection.html">
+    newton.selection
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="api/newton_sensors.html">
+    newton.sensors
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="api/newton_solvers.html">
+    newton.solvers
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="api/newton_usd.html">
+    newton.usd
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="api/newton_utils.html">
+    newton.utils
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="api/newton_viewer.html">
+    newton.viewer
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="faq.html">
+    FAQ
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="migration.html">
+    Migration Guide
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="integrations/index.html">
+    Integrations
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-external" href="https://github.com/newton-physics/newton">
+     GitHub
+  </a>
+</li>
+
+  </ul>
+</nav></div>
+          
+        
+      </div>
+    
+    
+    
+      <div class="sidebar-header-items__end">
+        
+          <div class="navbar-item">
+
+<button class="btn btn-sm nav-link pst-navbar-icon theme-switch-button pst-js-only" aria-label="Color mode" data-bs-title="Color mode"  data-bs-placement="bottom" data-bs-toggle="tooltip">
+  <i class="theme-switch fa-solid fa-sun                fa-lg" data-mode="light" title="Light"></i>
+  <i class="theme-switch fa-solid fa-moon               fa-lg" data-mode="dark"  title="Dark"></i>
+  <i class="theme-switch fa-solid fa-circle-half-stroke fa-lg" data-mode="auto"  title="System Settings"></i>
+</button></div>
+        
+          <div class="navbar-item">
+<div class="version-switcher__container dropdown pst-js-only">
+  <button id="pst-version-switcher-button-3"
+    type="button"
+    class="version-switcher__button btn btn-sm dropdown-toggle"
+    data-bs-toggle="dropdown"
+    aria-haspopup="listbox"
+    aria-controls="pst-version-switcher-list-3"
+    aria-label="Version switcher list"
+  >
+    Choose version  <!-- this text may get changed later by javascript -->
+    <span class="caret"></span>
+  </button>
+  <div id="pst-version-switcher-list-3"
+    class="version-switcher__menu dropdown-menu list-group-flush py-0"
+    role="listbox" aria-labelledby="pst-version-switcher-button-3">
+    <!-- dropdown will be populated by javascript on page load -->
+  </div>
+</div></div>
+        
+      </div>
+    
+  </div>
+  
+  
+  <div class="sidebar-primary-items__end sidebar-primary__section">
+      <div class="sidebar-primary-item">
+<div id="ethical-ad-placement"
+      class="flat"
+      data-ea-publisher="readthedocs"
+      data-ea-type="readthedocs-sidebar"
+      data-ea-manual="true">
+</div></div>
+  </div>
+
+
+      </div>
+      
+      <main id="main-content" class="bd-main" role="main">
+        
+        
+          <div class="bd-content">
+            <div class="bd-article-container">
+              
+              <div class="bd-header-article d-print-none">
+<div class="header-article-items header-article__inner">
+  
+    <div class="header-article-items__start">
+      
+        <div class="header-article-item">
+
+<nav aria-label="Breadcrumb" class="d-print-none">
+  <ul class="bd-breadcrumbs">
+    
+    <li class="breadcrumb-item breadcrumb-home">
+      <a href="index.html" class="nav-link" aria-label="Home">
+        <i class="fa-solid fa-home"></i>
+      </a>
+    </li>
+    <li class="breadcrumb-item active" aria-current="page"><span class="ellipsis">Newton/VBD Integration Boundary</span></li>
+  </ul>
+</nav>
+</div>
+      
+    </div>
+  
+  
+</div>
+</div>
+              
+              
+              
+                
+<div id="searchbox"></div>
+                <article class="bd-article">
+                  
+  <section id="newton-vbd-integration-boundary">
+<h1>Newton/VBD Integration Boundary<a class="headerlink" href="#newton-vbd-integration-boundary" title="Link to this heading">#</a></h1>
+<section id="scope">
+<h2>Scope<a class="headerlink" href="#scope" title="Link to this heading">#</a></h2>
+<p>This document describes what the current residual-shape planning stack reuses
+from Newton/VBD, what remains wrapper-level abstraction, and what would still
+need to change to claim a deeper internal Newton/VBD integration.</p>
+<p>The goal is to be explicit about the current evidence boundary. The current
+phase-2 implementation is useful and differentiable, but it is not a complete
+rewrite of the Newton cable plasticity internals.</p>
+</section>
+<section id="what-currently-reuses-newton-vbd">
+<h2>1. What currently reuses Newton/VBD<a class="headerlink" href="#what-currently-reuses-newton-vbd" title="Link to this heading">#</a></h2>
+<p>The current planner does reuse important parts of the repo:</p>
+<ol class="arabic simple">
+<li><p>Newton cable conventions:</p>
+<ul class="simple">
+<li><p>cable segment ordering</p></li>
+<li><p>cable joint semantic interpretation</p></li>
+<li><p>rod/cable initialization conventions</p></li>
+</ul>
+</li>
+<li><p>Newton utility initialization:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">newton.utils.create_straight_cable_points_and_quaternions(...)</span></code></p></li>
+<li><p>used inside <code class="docutils literal notranslate"><span class="pre">sim/vbd_dlo_wrapper.py</span></code></p></li>
+</ul>
+</li>
+<li><p>Repo-level material semantics:</p>
+<ul class="simple">
+<li><p>bending</p></li>
+<li><p>twist</p></li>
+<li><p>stretch</p></li>
+<li><p>shear</p></li>
+</ul>
+</li>
+<li><p>Repo audit and solver-interface alignment:</p>
+<ul class="simple">
+<li><p>the wrapper was intentionally designed around the repo’s existing cable
+representation instead of introducing an unrelated state layout</p></li>
+</ul>
+</li>
+</ol>
+</section>
+<section id="what-is-currently-wrapper-fallback-abstract-control">
+<h2>2. What is currently wrapper / fallback / abstract control<a class="headerlink" href="#what-is-currently-wrapper-fallback-abstract-control" title="Link to this heading">#</a></h2>
+<p>The following pieces are planner-layer abstractions, not direct Newton/VBD
+internal features:</p>
+<ol class="arabic simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">DLOState</span></code></p>
+<ul class="simple">
+<li><p>planner-facing centerline positions</p></li>
+<li><p>per-segment 6D plastic strain</p></li>
+<li><p>optional frame and velocity storage</p></li>
+</ul>
+</li>
+<li><p><code class="docutils literal notranslate"><span class="pre">compute_dlo_strain(...)</span></code></p>
+<ul class="simple">
+<li><p>a centerline/frame-based 6D strain abstraction</p></li>
+<li><p>not the native Newton solver state format</p></li>
+</ul>
+</li>
+<li><p><code class="docutils literal notranslate"><span class="pre">update_plastic_strain(...)</span></code></p>
+<ul class="simple">
+<li><p>smooth differentiable 6D plastic update</p></li>
+<li><p>lives outside the Newton cable plasticity kernels</p></li>
+</ul>
+</li>
+<li><p><code class="docutils literal notranslate"><span class="pre">simulate_manipulation_rollout(...)</span></code></p>
+<ul class="simple">
+<li><p>an abstract control-curve based manipulation rollout</p></li>
+<li><p>not a direct gripper contact solve inside Newton/VBD</p></li>
+</ul>
+</li>
+<li><p><code class="docutils literal notranslate"><span class="pre">simulate_release_relaxation(...)</span></code></p>
+<ul class="simple">
+<li><p>a differentiable fallback relaxation toward the plastic rest state</p></li>
+<li><p>not a true Newton VBD internal release solve</p></li>
+</ul>
+</li>
+</ol>
+</section>
+<section id="current-release-solver">
+<h2>3. Current release solver<a class="headerlink" href="#current-release-solver" title="Link to this heading">#</a></h2>
+<p>Current release solver:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">fallback_gradient_relaxation</span></code></p></li>
+</ul>
+<p>This is the value now written into <code class="docutils literal notranslate"><span class="pre">metrics.json</span></code> as <code class="docutils literal notranslate"><span class="pre">release_solver</span></code>.</p>
+<p>It is not a direct call into a Newton/VBD internal release-mode solver with the
+new 6D plastic state inside the solver core.</p>
+</section>
+<section id="does-the-current-6d-plastic-state-enter-the-newton-core">
+<h2>4. Does the current 6D plastic state enter the Newton core?<a class="headerlink" href="#does-the-current-6d-plastic-state-enter-the-newton-core" title="Link to this heading">#</a></h2>
+<p>No.</p>
+<p>Current state:</p>
+<ul class="simple">
+<li><p>the 6D plastic state exists at the planning-wrapper level</p></li>
+<li><p>it affects reconstructed residual shape and planning losses</p></li>
+<li><p>it does not currently overwrite or extend Newton’s internal cable plasticity
+buffers for all six components</p></li>
+</ul>
+<p>The built-in Newton plasticity is still mainly bending-oriented. The phase-2
+planner has its own 6D differentiable plastic abstraction on top.</p>
+</section>
+<section id="how-the-current-6d-plastic-state-affects-rollout">
+<h2>5. How the current 6D plastic state affects rollout<a class="headerlink" href="#how-the-current-6d-plastic-state-affects-rollout" title="Link to this heading">#</a></h2>
+<p>The current chain is:</p>
+<ol class="arabic simple">
+<li><p>abstract gripper action parameters</p></li>
+<li><p>decoded waypoints and control curve</p></li>
+<li><p>strain estimate from the control-induced state</p></li>
+<li><p>smooth 6D plastic update during manipulation</p></li>
+<li><p>release target reconstructed from plastic strain</p></li>
+<li><p>differentiable release relaxation toward that plastic rest shape</p></li>
+<li><p>released-shape loss</p></li>
+</ol>
+<p>So the 6D plastic state is absolutely active in the planning loop, but its
+influence currently flows through wrapper-side reconstruction and release logic.</p>
+</section>
+<section id="what-claims-the-current-implementation-supports">
+<h2>6. What claims the current implementation supports<a class="headerlink" href="#what-claims-the-current-implementation-supports" title="Link to this heading">#</a></h2>
+<p>The current implementation supports the following claim:</p>
+<ul class="simple">
+<li><p>a simulation-only differentiable elastoplastic planner can optimize a shared
+abstract action space so that released residual shape matches a target curve
+better than elastic-only and transient-shape baselines</p></li>
+</ul>
+<p>The current implementation does <strong>not</strong> yet support the stronger claim:</p>
+<ul class="simple">
+<li><p>Newton/VBD cable internals have been fully upgraded to a native 6D
+per-segment elastoplastic internal state with release dynamics solved inside
+the Newton core</p></li>
+</ul>
+</section>
+<section id="what-would-need-to-change-for-deeper-newton-vbd-integration">
+<h2>7. What would need to change for deeper Newton/VBD integration<a class="headerlink" href="#what-would-need-to-change-for-deeper-newton-vbd-integration" title="Link to this heading">#</a></h2>
+<p>To move from the current wrapper into deeper Newton/VBD integration, the next
+steps would likely include:</p>
+<ol class="arabic simple">
+<li><p>Extend internal cable state in Newton/VBD:</p>
+<ul class="simple">
+<li><p>add native solver-side plastic variables for twist, stretch, and shear</p></li>
+<li><p>not only bending-like curvature state</p></li>
+</ul>
+</li>
+<li><p>Update cable yield / return mapping kernels:</p>
+<ul class="simple">
+<li><p>generalize the current plastic update path beyond bending-focused behavior</p></li>
+</ul>
+</li>
+<li><p>Feed action effects through a more physical interaction interface:</p>
+<ul class="simple">
+<li><p>constraints or contacts inside Newton/VBD</p></li>
+<li><p>instead of only wrapper-side control-curve deformation</p></li>
+</ul>
+</li>
+<li><p>Replace fallback release relaxation with a Newton-core release solve:</p>
+<ul class="simple">
+<li><p>ideally with the same internal plastic state used during manipulation</p></li>
+</ul>
+</li>
+<li><p>Validate gradients through the deeper integrated path:</p>
+<ul class="simple">
+<li><p>especially around release dynamics and plastic updates</p></li>
+</ul>
+</li>
+</ol>
+</section>
+<section id="current-risks">
+<h2>8. Current risks<a class="headerlink" href="#current-risks" title="Link to this heading">#</a></h2>
+<section id="a-action-to-shape-abstraction">
+<h3>A. Action-to-shape abstraction<a class="headerlink" href="#a-action-to-shape-abstraction" title="Link to this heading">#</a></h3>
+<p>The current manipulation rollout uses an abstract control curve and strain
+reconstruction. That is useful for optimization, but it is not the same as a
+contact-rich gripper simulation.</p>
+</section>
+<section id="b-simplified-release-relaxation">
+<h3>B. Simplified release relaxation<a class="headerlink" href="#b-simplified-release-relaxation" title="Link to this heading">#</a></h3>
+<p>Release currently uses a differentiable fallback relaxation, not a full Newton
+internal release solve with contact and all internal solver effects.</p>
+</section>
+<section id="c-6d-strain-vs-cable-dof-mapping">
+<h3>C. 6D strain vs cable DOF mapping<a class="headerlink" href="#c-6d-strain-vs-cable-dof-mapping" title="Link to this heading">#</a></h3>
+<p>The mapping from the planner’s 6D strain vector to actual cable behavior is
+reasonable and aligned with repo semantics, but it remains a wrapper-level
+modeling choice.</p>
+</section>
+<section id="d-gradient-smoothness">
+<h3>D. Gradient smoothness<a class="headerlink" href="#d-gradient-smoothness" title="Link to this heading">#</a></h3>
+<p>The current planner deliberately uses smooth updates and numerically protected
+rotation logs. That improves differentiability, but also makes the planner less
+identical to a harder-threshold physical update rule.</p>
+</section>
+<section id="e-sim-to-real-gap">
+<h3>E. Sim-to-real gap<a class="headerlink" href="#e-sim-to-real-gap" title="Link to this heading">#</a></h3>
+<p>Because both manipulation and release are still partly abstract, the current
+results should be interpreted as strong simulation-side evidence, not as
+hardware-ready evidence.</p>
+</section>
+</section>
+<section id="bottom-line">
+<h2>Bottom Line<a class="headerlink" href="#bottom-line" title="Link to this heading">#</a></h2>
+<p>The current phase-2 planner is:</p>
+<ul class="simple">
+<li><p>Newton-compatible</p></li>
+<li><p>differentiable</p></li>
+<li><p>useful for residual-shape-planning experiments</p></li>
+</ul>
+<p>It is not yet:</p>
+<ul class="simple">
+<li><p>a full Newton/VBD internal 6D plastic cable implementation</p></li>
+</ul>
+<p>That distinction matters, and the current documentation and experiment claims
+should preserve it.</p>
+</section>
+</section>
+
+
+                </article>
+              
+              
+              
+              
+              
+            </div>
+            
+            
+              
+                <dialog id="pst-secondary-sidebar-modal"></dialog>
+                <div id="pst-secondary-sidebar" class="bd-sidebar-secondary bd-toc"><div class="sidebar-secondary-items sidebar-secondary__inner">
+
+
+  <div class="sidebar-secondary-item">
+<div
+    id="pst-page-navigation-heading-2"
+    class="page-toc tocsection onthispage">
+    <i class="fa-solid fa-list"></i> On this page
+  </div>
+  <nav class="bd-toc-nav page-toc" aria-labelledby="pst-page-navigation-heading-2">
+    <ul class="visible nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#scope">Scope</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#what-currently-reuses-newton-vbd">1. What currently reuses Newton/VBD</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#what-is-currently-wrapper-fallback-abstract-control">2. What is currently wrapper / fallback / abstract control</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#current-release-solver">3. Current release solver</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#does-the-current-6d-plastic-state-enter-the-newton-core">4. Does the current 6D plastic state enter the Newton core?</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#how-the-current-6d-plastic-state-affects-rollout">5. How the current 6D plastic state affects rollout</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#what-claims-the-current-implementation-supports">6. What claims the current implementation supports</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#what-would-need-to-change-for-deeper-newton-vbd-integration">7. What would need to change for deeper Newton/VBD integration</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#current-risks">8. Current risks</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#a-action-to-shape-abstraction">A. Action-to-shape abstraction</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#b-simplified-release-relaxation">B. Simplified release relaxation</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#c-6d-strain-vs-cable-dof-mapping">C. 6D strain vs cable DOF mapping</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#d-gradient-smoothness">D. Gradient smoothness</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#e-sim-to-real-gap">E. Sim-to-real gap</a></li>
+</ul>
+</li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#bottom-line">Bottom Line</a></li>
+</ul>
+  </nav></div>
+
+</div></div>
+              
+            
+          </div>
+          <footer class="bd-footer-content">
+            
+          </footer>
+        
+      </main>
+    </div>
+  </div>
+  
+  <!-- Scripts loaded after <body> so the DOM is not blocked -->
+  <script defer src="_static/scripts/bootstrap.js?digest=8878045cc6db502f8baf"></script>
+<script defer src="_static/scripts/pydata-sphinx-theme.js?digest=8878045cc6db502f8baf"></script>
+
+  <footer class="bd-footer">
+<div class="bd-footer__inner bd-page-width">
+  
+    <div class="footer-items__start">
+      
+        <div class="footer-item">
+
+  <p class="copyright">
+    
+      © Copyright 2026, The Newton Developers. Documentation licensed under CC-BY-4.0.
+      <br/>
+    
+  </p>
+</div>
+      
+    </div>
+  
+  
+  
+    <div class="footer-items__end">
+      
+        <div class="footer-item">
+<p class="theme-version">
+  <!-- # L10n: Setting the PST URL as an argument as this does not need to be localized -->
+  Built with the <a href="https://pydata-sphinx-theme.readthedocs.io/en/stable/index.html">PyData Sphinx Theme</a> 0.16.1.
+</p></div>
+      
+    </div>
+  
+</div>
+
+  </footer>
+  </body>
+</html>

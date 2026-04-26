@@ -1,0 +1,1148 @@
+
+<!DOCTYPE html>
+
+
+<html lang="en" data-content_root="./" >
+
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+    <title>Simulation MVP Progress Report &#8212; Newton Physics</title>
+  
+  
+  
+  <script data-cfasync="false">
+    document.documentElement.dataset.mode = localStorage.getItem("mode") || "";
+    document.documentElement.dataset.theme = localStorage.getItem("theme") || "";
+  </script>
+  <!--
+    this give us a css class that will be invisible only if js is disabled
+  -->
+  <noscript>
+    <style>
+      .pst-js-only { display: none !important; }
+
+    </style>
+  </noscript>
+  
+  <!-- Loaded before other Sphinx assets -->
+  <link href="_static/styles/theme.css?digest=8878045cc6db502f8baf" rel="stylesheet" />
+<link href="_static/styles/pydata-sphinx-theme.css?digest=8878045cc6db502f8baf" rel="stylesheet" />
+
+    <link rel="stylesheet" type="text/css" href="_static/pygments.css?v=8f2a1f02" />
+    <link rel="stylesheet" type="text/css" href="_static/copybutton.css?v=76b2166b" />
+    <link rel="stylesheet" type="text/css" href="_static/sphinx-design.min.css?v=95c83b7e" />
+    <link rel="stylesheet" type="text/css" href="_static/custom.css?v=b2b65678" />
+  
+  <!-- So that users can add custom icons -->
+  <script src="_static/scripts/fontawesome.js?digest=8878045cc6db502f8baf"></script>
+  <!-- Pre-loaded scripts that we'll load fully later -->
+  <link rel="preload" as="script" href="_static/scripts/bootstrap.js?digest=8878045cc6db502f8baf" />
+<link rel="preload" as="script" href="_static/scripts/pydata-sphinx-theme.js?digest=8878045cc6db502f8baf" />
+
+    <script src="_static/documentation_options.js?v=1c471e8e"></script>
+    <script src="_static/doctools.js?v=9bcbadda"></script>
+    <script src="_static/sphinx_highlight.js?v=dc90522c"></script>
+    <script src="_static/clipboard.min.js?v=a7894cd8"></script>
+    <script src="_static/copybutton.js?v=f281be69"></script>
+    <script src="_static/design-tabs.js?v=f930bc37"></script>
+    <script crossorigin="anonymous" integrity="sha256-Ae2Vz/4ePdIu6ZyI/5ZGsYnb+m0JlOmKPjt6XZ9JJkA=" src="https://cdnjs.cloudflare.com/ajax/libs/require.js/2.3.4/require.min.js"></script>
+    <script>DOCUMENTATION_OPTIONS.pagename = 'simulation_mvp_progress_report';</script>
+    <script>
+        DOCUMENTATION_OPTIONS.theme_version = '0.16.1';
+        DOCUMENTATION_OPTIONS.theme_switcher_json_url = 'https://newton-physics.github.io/newton/switcher.json';
+        DOCUMENTATION_OPTIONS.theme_switcher_version_match = 'dev';
+        DOCUMENTATION_OPTIONS.show_version_warning_banner =
+            false;
+        </script>
+    <link rel="index" title="Index" href="genindex.html" />
+    <link rel="search" title="Search" href="search.html" />
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <meta name="docsearch:language" content="en"/>
+  <meta name="docsearch:version" content="" />
+  </head>
+  
+  
+  <body data-bs-spy="scroll" data-bs-target=".bd-toc-nav" data-offset="180" data-bs-root-margin="0px 0px -60%" data-default-mode="">
+
+  
+  
+  <div id="pst-skip-link" class="skip-link d-print-none"><a href="#main-content">Skip to main content</a></div>
+  
+  <div id="pst-scroll-pixel-helper"></div>
+  
+  <button type="button" class="btn rounded-pill" id="pst-back-to-top">
+    <i class="fa-solid fa-arrow-up"></i>Back to top</button>
+
+  
+  <dialog id="pst-search-dialog">
+    
+<form class="bd-search d-flex align-items-center"
+      action="search.html"
+      method="get">
+  <i class="fa-solid fa-magnifying-glass"></i>
+  <input type="search"
+         class="form-control"
+         name="q"
+         placeholder="Search the docs ..."
+         aria-label="Search the docs ..."
+         autocomplete="off"
+         autocorrect="off"
+         autocapitalize="off"
+         spellcheck="false"/>
+  <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd>K</kbd></span>
+</form>
+  </dialog>
+
+  <div class="pst-async-banner-revealer d-none">
+  <aside id="bd-header-version-warning" class="d-none d-print-none" aria-label="Version warning"></aside>
+</div>
+
+  
+    <header class="bd-header navbar navbar-expand-lg bd-navbar d-print-none">
+<div class="bd-header__inner bd-page-width">
+  <button class="pst-navbar-icon sidebar-toggle primary-toggle" aria-label="Site navigation">
+    <span class="fa-solid fa-bars"></span>
+  </button>
+  
+  
+  <div class="col-lg-3 navbar-header-items__start">
+    
+      <div class="navbar-item">
+
+  
+    
+  
+
+<a class="navbar-brand logo" href="index.html">
+  
+  
+  
+  
+  
+    
+    
+      
+    
+    
+    <img src="_static/newton-logo-light.png" class="logo__image only-light" alt="Newton Physics Logo"/>
+    <img src="_static/newton-logo-dark.png" class="logo__image only-dark pst-js-only" alt="Newton Physics Logo"/>
+  
+  
+    <p class="title logo__title">Newton Physics <span style='font-size: 0.8em; color: #888;'>(1.1.0.dev0)</span></p>
+  
+</a></div>
+    
+  </div>
+  
+  <div class="col-lg-9 navbar-header-items">
+    
+    <div class="me-auto navbar-header-items__center">
+      
+        <div class="navbar-item">
+<nav>
+  <ul class="bd-navbar-elements navbar-nav">
+    
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="guide/overview.html">
+    Overview
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="guide/installation.html">
+    Installation
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="guide/visualization.html">
+    Visualization
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="guide/tutorials.html">
+    Tutorials
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="guide/development.html">
+    Development
+  </a>
+</li>
+
+            <li class="nav-item dropdown">
+                <button class="btn dropdown-toggle nav-item" type="button"
+                data-bs-toggle="dropdown" aria-expanded="false"
+                aria-controls="pst-nav-more-links">
+                    More
+                </button>
+                <ul id="pst-nav-more-links" class="dropdown-menu">
+                    
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="concepts/worlds.html">
+    Worlds
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="concepts/articulations.html">
+    Articulations
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="concepts/mass_inertia.html">
+    Mass and Inertia
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="concepts/sites.html">
+    Sites
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="concepts/sensors.html">
+    Sensors
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="concepts/conventions.html">
+    Conventions
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="concepts/usd_parsing.html">
+    USD Parsing
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="concepts/custom_attributes.html">
+    Custom Attributes
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="concepts/extended_attributes.html">
+    Extended Attributes
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="concepts/collisions.html">
+    Collisions and Contacts
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="api/newton.html">
+    newton
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="api/newton_geometry.html">
+    newton.geometry
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="api/newton_ik.html">
+    newton.ik
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="api/newton_math.html">
+    newton.math
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="api/newton_selection.html">
+    newton.selection
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="api/newton_sensors.html">
+    newton.sensors
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="api/newton_solvers.html">
+    newton.solvers
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="api/newton_usd.html">
+    newton.usd
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="api/newton_utils.html">
+    newton.utils
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="api/newton_viewer.html">
+    newton.viewer
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="faq.html">
+    FAQ
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="migration.html">
+    Migration Guide
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-internal" href="integrations/index.html">
+    Integrations
+  </a>
+</li>
+
+
+<li class=" ">
+  <a class="nav-link dropdown-item nav-external" href="https://github.com/newton-physics/newton">
+     GitHub
+  </a>
+</li>
+
+                </ul>
+            </li>
+            
+  </ul>
+</nav></div>
+      
+    </div>
+    
+    
+    <div class="navbar-header-items__end">
+      
+        <div class="navbar-item navbar-persistent--container">
+          
+
+<button class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+ <i class="fa-solid fa-magnifying-glass"></i>
+ <span class="search-button__default-text">Search</span>
+ <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+</button>
+        </div>
+      
+      
+        <div class="navbar-item">
+
+<button class="btn btn-sm nav-link pst-navbar-icon theme-switch-button pst-js-only" aria-label="Color mode" data-bs-title="Color mode"  data-bs-placement="bottom" data-bs-toggle="tooltip">
+  <i class="theme-switch fa-solid fa-sun                fa-lg" data-mode="light" title="Light"></i>
+  <i class="theme-switch fa-solid fa-moon               fa-lg" data-mode="dark"  title="Dark"></i>
+  <i class="theme-switch fa-solid fa-circle-half-stroke fa-lg" data-mode="auto"  title="System Settings"></i>
+</button></div>
+      
+        <div class="navbar-item">
+<div class="version-switcher__container dropdown pst-js-only">
+  <button id="pst-version-switcher-button-2"
+    type="button"
+    class="version-switcher__button btn btn-sm dropdown-toggle"
+    data-bs-toggle="dropdown"
+    aria-haspopup="listbox"
+    aria-controls="pst-version-switcher-list-2"
+    aria-label="Version switcher list"
+  >
+    Choose version  <!-- this text may get changed later by javascript -->
+    <span class="caret"></span>
+  </button>
+  <div id="pst-version-switcher-list-2"
+    class="version-switcher__menu dropdown-menu list-group-flush py-0"
+    role="listbox" aria-labelledby="pst-version-switcher-button-2">
+    <!-- dropdown will be populated by javascript on page load -->
+  </div>
+</div></div>
+      
+    </div>
+    
+  </div>
+  
+  
+    <div class="navbar-persistent--mobile">
+
+<button class="btn search-button-field search-button__button pst-js-only" title="Search" aria-label="Search" data-bs-placement="bottom" data-bs-toggle="tooltip">
+ <i class="fa-solid fa-magnifying-glass"></i>
+ <span class="search-button__default-text">Search</span>
+ <span class="search-button__kbd-shortcut"><kbd class="kbd-shortcut__modifier">Ctrl</kbd>+<kbd class="kbd-shortcut__modifier">K</kbd></span>
+</button>
+    </div>
+  
+
+  
+    <button class="pst-navbar-icon sidebar-toggle secondary-toggle" aria-label="On this page">
+      <span class="fa-solid fa-outdent"></span>
+    </button>
+  
+</div>
+
+    </header>
+  
+
+  <div class="bd-container">
+    <div class="bd-container__inner bd-page-width">
+      
+      
+      
+        
+      
+      <dialog id="pst-primary-sidebar-modal"></dialog>
+      <div id="pst-primary-sidebar" class="bd-sidebar-primary bd-sidebar hide-on-wide">
+        
+
+  
+  <div class="sidebar-header-items sidebar-primary__section">
+    
+    
+      <div class="sidebar-header-items__center">
+        
+          
+          
+            <div class="navbar-item">
+<nav>
+  <ul class="bd-navbar-elements navbar-nav">
+    
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="guide/overview.html">
+    Overview
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="guide/installation.html">
+    Installation
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="guide/visualization.html">
+    Visualization
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="guide/tutorials.html">
+    Tutorials
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="guide/development.html">
+    Development
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="concepts/worlds.html">
+    Worlds
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="concepts/articulations.html">
+    Articulations
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="concepts/mass_inertia.html">
+    Mass and Inertia
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="concepts/sites.html">
+    Sites
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="concepts/sensors.html">
+    Sensors
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="concepts/conventions.html">
+    Conventions
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="concepts/usd_parsing.html">
+    USD Parsing
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="concepts/custom_attributes.html">
+    Custom Attributes
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="concepts/extended_attributes.html">
+    Extended Attributes
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="concepts/collisions.html">
+    Collisions and Contacts
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="api/newton.html">
+    newton
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="api/newton_geometry.html">
+    newton.geometry
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="api/newton_ik.html">
+    newton.ik
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="api/newton_math.html">
+    newton.math
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="api/newton_selection.html">
+    newton.selection
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="api/newton_sensors.html">
+    newton.sensors
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="api/newton_solvers.html">
+    newton.solvers
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="api/newton_usd.html">
+    newton.usd
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="api/newton_utils.html">
+    newton.utils
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="api/newton_viewer.html">
+    newton.viewer
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="faq.html">
+    FAQ
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="migration.html">
+    Migration Guide
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-internal" href="integrations/index.html">
+    Integrations
+  </a>
+</li>
+
+
+<li class="nav-item ">
+  <a class="nav-link nav-external" href="https://github.com/newton-physics/newton">
+     GitHub
+  </a>
+</li>
+
+  </ul>
+</nav></div>
+          
+        
+      </div>
+    
+    
+    
+      <div class="sidebar-header-items__end">
+        
+          <div class="navbar-item">
+
+<button class="btn btn-sm nav-link pst-navbar-icon theme-switch-button pst-js-only" aria-label="Color mode" data-bs-title="Color mode"  data-bs-placement="bottom" data-bs-toggle="tooltip">
+  <i class="theme-switch fa-solid fa-sun                fa-lg" data-mode="light" title="Light"></i>
+  <i class="theme-switch fa-solid fa-moon               fa-lg" data-mode="dark"  title="Dark"></i>
+  <i class="theme-switch fa-solid fa-circle-half-stroke fa-lg" data-mode="auto"  title="System Settings"></i>
+</button></div>
+        
+          <div class="navbar-item">
+<div class="version-switcher__container dropdown pst-js-only">
+  <button id="pst-version-switcher-button-3"
+    type="button"
+    class="version-switcher__button btn btn-sm dropdown-toggle"
+    data-bs-toggle="dropdown"
+    aria-haspopup="listbox"
+    aria-controls="pst-version-switcher-list-3"
+    aria-label="Version switcher list"
+  >
+    Choose version  <!-- this text may get changed later by javascript -->
+    <span class="caret"></span>
+  </button>
+  <div id="pst-version-switcher-list-3"
+    class="version-switcher__menu dropdown-menu list-group-flush py-0"
+    role="listbox" aria-labelledby="pst-version-switcher-button-3">
+    <!-- dropdown will be populated by javascript on page load -->
+  </div>
+</div></div>
+        
+      </div>
+    
+  </div>
+  
+  
+  <div class="sidebar-primary-items__end sidebar-primary__section">
+      <div class="sidebar-primary-item">
+<div id="ethical-ad-placement"
+      class="flat"
+      data-ea-publisher="readthedocs"
+      data-ea-type="readthedocs-sidebar"
+      data-ea-manual="true">
+</div></div>
+  </div>
+
+
+      </div>
+      
+      <main id="main-content" class="bd-main" role="main">
+        
+        
+          <div class="bd-content">
+            <div class="bd-article-container">
+              
+              <div class="bd-header-article d-print-none">
+<div class="header-article-items header-article__inner">
+  
+    <div class="header-article-items__start">
+      
+        <div class="header-article-item">
+
+<nav aria-label="Breadcrumb" class="d-print-none">
+  <ul class="bd-breadcrumbs">
+    
+    <li class="breadcrumb-item breadcrumb-home">
+      <a href="index.html" class="nav-link" aria-label="Home">
+        <i class="fa-solid fa-home"></i>
+      </a>
+    </li>
+    <li class="breadcrumb-item active" aria-current="page"><span class="ellipsis">Simulation MVP Progress Report</span></li>
+  </ul>
+</nav>
+</div>
+      
+    </div>
+  
+  
+</div>
+</div>
+              
+              
+              
+                
+<div id="searchbox"></div>
+                <article class="bd-article">
+                  
+  <section id="simulation-mvp-progress-report">
+<h1>Simulation MVP Progress Report<a class="headerlink" href="#simulation-mvp-progress-report" title="Link to this heading">#</a></h1>
+<section id="scope">
+<h2>Scope<a class="headerlink" href="#scope" title="Link to this heading">#</a></h2>
+<p>This report summarizes both:</p>
+<ol class="arabic simple">
+<li><p>the phase-1 simulation-only residual-shape programming MVP, and</p></li>
+<li><p>the phase-2 stabilization work that turns the MVP into a more defensible
+experimental prototype.</p></li>
+</ol>
+<p>The current stack is still a Newton-compatible differentiable planning wrapper,
+not a solver-core rewrite of Newton/VBD cable plasticity. That distinction is
+intentional and documented more explicitly in
+<code class="docutils literal notranslate"><span class="pre">docs/newton_vbd_integration_boundary.md</span></code>.</p>
+</section>
+<section id="completed-files">
+<h2>Completed Files<a class="headerlink" href="#completed-files" title="Link to this heading">#</a></h2>
+<section id="core-simulation">
+<h3>Core simulation<a class="headerlink" href="#core-simulation" title="Link to this heading">#</a></h3>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">sim/dlo_state.py</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">sim/dlo_strain.py</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">sim/dlo_energy.py</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">sim/plasticity.py</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">sim/release_relaxation.py</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">sim/vbd_dlo_wrapper.py</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">sim/rotation.py</span></code></p></li>
+</ul>
+</section>
+<section id="planning">
+<h3>Planning<a class="headerlink" href="#planning" title="Link to this heading">#</a></h3>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">planning/action_parameterization.py</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">planning/residual_shape_loss.py</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">planning/residual_shape_optimizer.py</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">planning/baselines.py</span></code></p></li>
+</ul>
+</section>
+<section id="targets-and-analysis">
+<h3>Targets and analysis<a class="headerlink" href="#targets-and-analysis" title="Link to this heading">#</a></h3>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">targets/target_shapes.py</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">analysis/metrics.py</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">analysis/visualization.py</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">analysis/video.py</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">analysis/logging_utils.py</span></code></p></li>
+</ul>
+</section>
+<section id="experiments-and-configs">
+<h3>Experiments and configs<a class="headerlink" href="#experiments-and-configs" title="Link to this heading">#</a></h3>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">experiments/common.py</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">experiments/configs/residual_shape_default.yaml</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">experiments/configs/residual_shape_phase2_stable.yaml</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">experiments/run_residual_shape_planning.py</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">experiments/run_ablation.py</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">experiments/run_gradient_check.py</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">experiments/diagnose_residual_planning.py</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">experiments/sweep_plasticity_params.py</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">experiments/summarize_results.py</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">scripts/run_simulation_mvp.sh</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">scripts/run_phase2_benchmark.sh</span></code></p></li>
+</ul>
+</section>
+<section id="tests">
+<h3>Tests<a class="headerlink" href="#tests" title="Link to this heading">#</a></h3>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">tests/test_plasticity_update.py</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">tests/test_release_relaxation.py</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">tests/test_gradient_check.py</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">tests/test_target_shapes.py</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">tests/conftest.py</span></code></p></li>
+</ul>
+</section>
+<section id="audit-and-status-docs">
+<h3>Audit and status docs<a class="headerlink" href="#audit-and-status-docs" title="Link to this heading">#</a></h3>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">docs/code_audit_simulation_mvp.md</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">docs/phase2_regression_status.md</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">docs/full_vs_elastic_diagnosis_phase2.md</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">docs/newton_vbd_integration_boundary.md</span></code></p></li>
+</ul>
+</section>
+</section>
+<section id="passed-tests">
+<h2>Passed Tests<a class="headerlink" href="#passed-tests" title="Link to this heading">#</a></h2>
+<p>Current regression status:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">pytest</span> <span class="pre">tests/test_plasticity_update.py</span> <span class="pre">-q</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">pytest</span> <span class="pre">tests/test_target_shapes.py</span> <span class="pre">-q</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">pytest</span> <span class="pre">tests/test_release_relaxation.py</span> <span class="pre">-q</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">pytest</span> <span class="pre">tests/test_gradient_check.py</span> <span class="pre">-q</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">pytest</span> <span class="pre">tests</span> <span class="pre">-q</span></code></p></li>
+</ul>
+<p>All of the above pass, with the latest full run reporting <code class="docutils literal notranslate"><span class="pre">13</span> <span class="pre">passed</span></code>.</p>
+</section>
+<section id="phase-1-smoke-outputs">
+<h2>Phase-1 Smoke Outputs<a class="headerlink" href="#phase-1-smoke-outputs" title="Link to this heading">#</a></h2>
+<p>The original phase-1 smoke outputs remain available under:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">outputs/residual_shape_planning_smoke/c_shape/full/seed_0</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">outputs/residual_shape_planning_smoke/c_shape/elastic_only/seed_0</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">outputs/residual_shape_planning_smoke/c_shape/no_release_objective/seed_0</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">outputs/residual_shape_planning_smoke/s_shape/full/seed_0</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">outputs/residual_shape_planning_smoke/s_shape/elastic_only/seed_0</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">outputs/gradient_check/c_shape</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">outputs/summary_smoke</span></code></p></li>
+</ul>
+<p>Phase-1 representative numbers:</p>
+<section id="c-shape">
+<h3><code class="docutils literal notranslate"><span class="pre">c_shape</span></code><a class="headerlink" href="#c-shape" title="Link to this heading">#</a></h3>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">full</span></code> released centerline RMSE: <code class="docutils literal notranslate"><span class="pre">0.1534</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">elastic_only</span></code> released centerline RMSE: <code class="docutils literal notranslate"><span class="pre">0.1716</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">no_release_objective</span></code> released centerline RMSE: <code class="docutils literal notranslate"><span class="pre">0.1581</span></code></p></li>
+</ul>
+</section>
+<section id="s-shape">
+<h3><code class="docutils literal notranslate"><span class="pre">s_shape</span></code><a class="headerlink" href="#s-shape" title="Link to this heading">#</a></h3>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">full</span></code> released centerline RMSE: <code class="docutils literal notranslate"><span class="pre">0.0639</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">elastic_only</span></code> released centerline RMSE: <code class="docutils literal notranslate"><span class="pre">0.0662</span></code></p></li>
+</ul>
+<p>These numbers established that the loop worked, but the full-method advantage
+was still modest.</p>
+</section>
+</section>
+<section id="phase-2-stable-configuration">
+<h2>Phase-2 Stable Configuration<a class="headerlink" href="#phase-2-stable-configuration" title="Link to this heading">#</a></h2>
+<p>Phase 2 added:</p>
+<ul class="simple">
+<li><p>regression logging</p></li>
+<li><p>a diagnosis script for <code class="docutils literal notranslate"><span class="pre">full</span></code> vs <code class="docutils literal notranslate"><span class="pre">elastic_only</span></code></p></li>
+<li><p>a staged plasticity/action/target sweep</p></li>
+<li><p>a stable benchmark config at
+<code class="docutils literal notranslate"><span class="pre">experiments/configs/residual_shape_phase2_stable.yaml</span></code></p></li>
+<li><p>stronger visualization and summary outputs</p></li>
+</ul>
+<p>The stable config was selected from a structured sweep in
+<code class="docutils literal notranslate"><span class="pre">outputs/sweeps_phase2</span></code> using the following criteria:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">full_rmse</span> <span class="pre">&lt;</span> <span class="pre">elastic_rmse</span></code></p></li>
+<li><p>positive plastic strain for <code class="docutils literal notranslate"><span class="pre">full</span></code></p></li>
+<li><p>no NaN or Inf</p></li>
+<li><p>shared action space across methods</p></li>
+<li><p>reasonable action and strain magnitudes</p></li>
+</ul>
+</section>
+<section id="current-phase-2-output-paths">
+<h2>Current Phase-2 Output Paths<a class="headerlink" href="#current-phase-2-output-paths" title="Link to this heading">#</a></h2>
+<section id="regression-and-diagnostics">
+<h3>Regression and diagnostics<a class="headerlink" href="#regression-and-diagnostics" title="Link to this heading">#</a></h3>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">outputs/residual_shape_planning_phase2_smoke</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">outputs/diagnostics_phase2/c_shape</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">outputs/sweeps_phase2</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">outputs/gradient_check/c_shape</span></code></p></li>
+</ul>
+</section>
+<section id="multi-seed-benchmark">
+<h3>Multi-seed benchmark<a class="headerlink" href="#multi-seed-benchmark" title="Link to this heading">#</a></h3>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">outputs/residual_shape_planning_phase2</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">outputs/summary_phase2</span></code></p></li>
+</ul>
+<p>Representative artifacts now include:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">final_shape_overlay.png</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">loss_curve.png</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">loaded_vs_released_overlay.png</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">plastic_strain_distribution.png</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">rollout.mp4</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">metrics.json</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">history.csv</span></code></p></li>
+</ul>
+</section>
+</section>
+<section id="current-phase-2-results">
+<h2>Current Phase-2 Results<a class="headerlink" href="#current-phase-2-results" title="Link to this heading">#</a></h2>
+<section id="c-shape-multi-seed-summary">
+<h3><code class="docutils literal notranslate"><span class="pre">c_shape</span></code> multi-seed summary<a class="headerlink" href="#c-shape-multi-seed-summary" title="Link to this heading">#</a></h3>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">full</span></code> mean RMSE: <code class="docutils literal notranslate"><span class="pre">0.01773</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">elastic_only</span></code> mean RMSE: <code class="docutils literal notranslate"><span class="pre">0.13461</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">no_release_objective</span></code> mean RMSE: <code class="docutils literal notranslate"><span class="pre">0.11644</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">full</span></code> improvement vs <code class="docutils literal notranslate"><span class="pre">elastic_only</span></code>: <code class="docutils literal notranslate"><span class="pre">86.83%</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">full</span></code> improvement vs <code class="docutils literal notranslate"><span class="pre">no_release_objective</span></code>: <code class="docutils literal notranslate"><span class="pre">84.77%</span></code></p></li>
+</ul>
+</section>
+<section id="s-shape-multi-seed-summary">
+<h3><code class="docutils literal notranslate"><span class="pre">s_shape</span></code> multi-seed summary<a class="headerlink" href="#s-shape-multi-seed-summary" title="Link to this heading">#</a></h3>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">full</span></code> mean RMSE: <code class="docutils literal notranslate"><span class="pre">0.06185</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">elastic_only</span></code> mean RMSE: <code class="docutils literal notranslate"><span class="pre">0.06626</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">no_release_objective</span></code> mean RMSE: <code class="docutils literal notranslate"><span class="pre">0.07001</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">full</span></code> improvement vs <code class="docutils literal notranslate"><span class="pre">elastic_only</span></code>: <code class="docutils literal notranslate"><span class="pre">6.66%</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">full</span></code> improvement vs <code class="docutils literal notranslate"><span class="pre">no_release_objective</span></code>: <code class="docutils literal notranslate"><span class="pre">11.66%</span></code></p></li>
+</ul>
+</section>
+<section id="additional-smoke-checks">
+<h3>Additional smoke checks<a class="headerlink" href="#additional-smoke-checks" title="Link to this heading">#</a></h3>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">u_shape</span></code></p>
+<ul>
+<li><p><code class="docutils literal notranslate"><span class="pre">full</span></code> RMSE: <code class="docutils literal notranslate"><span class="pre">0.14884</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">elastic_only</span></code> RMSE: <code class="docutils literal notranslate"><span class="pre">0.23974</span></code></p></li>
+</ul>
+</li>
+<li><p><code class="docutils literal notranslate"><span class="pre">twist_3d</span></code></p>
+<ul>
+<li><p><code class="docutils literal notranslate"><span class="pre">full</span></code> RMSE: <code class="docutils literal notranslate"><span class="pre">0.07158</span></code></p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">elastic_only</span></code> RMSE: <code class="docutils literal notranslate"><span class="pre">0.07432</span></code></p></li>
+</ul>
+</li>
+</ul>
+</section>
+</section>
+<section id="why-the-phase-1-advantage-was-modest">
+<h2>Why The Phase-1 Advantage Was Modest<a class="headerlink" href="#why-the-phase-1-advantage-was-modest" title="Link to this heading">#</a></h2>
+<p>The main phase-1 bottlenecks were:</p>
+<ol class="arabic simple">
+<li><p>a heavy default rollout configuration that made iteration counts expensive
+before enough sweep/diagnostic coverage had been run</p></li>
+<li><p>a plasticity regime that was too weak to create a pronounced residual-shape
+separation</p></li>
+<li><p>an action parameterization that was smooth and differentiable, but not yet
+strong enough to expose large loaded-vs-released gaps</p></li>
+<li><p>target settings that were sometimes too easy for transient elastic shaping
+to mimic</p></li>
+</ol>
+</section>
+<section id="what-the-phase-2-diagnostics-show">
+<h2>What The Phase-2 Diagnostics Show<a class="headerlink" href="#what-the-phase-2-diagnostics-show" title="Link to this heading">#</a></h2>
+<p>The diagnosis in <code class="docutils literal notranslate"><span class="pre">docs/full_vs_elastic_diagnosis_phase2.md</span></code> shows:</p>
+<ol class="arabic simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">full</span></code> really does accumulate plastic strain</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">elastic_only</span></code> really keeps plastic strain at zero</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">full</span></code> optimizes the released state</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">no_release_objective</span></code> optimizes the grasped terminal state and selects
+best actions by that grasped objective, not by released evaluation loss</p></li>
+<li><p>the strongest gains currently happen on bending-dominated targets such as
+<code class="docutils literal notranslate"><span class="pre">c_shape</span></code></p></li>
+<li><p>the gains are smaller on <code class="docutils literal notranslate"><span class="pre">s_shape</span></code> and <code class="docutils literal notranslate"><span class="pre">twist_3d</span></code>, which suggests that the
+current wrapper still favors bending-rich residual shape programming over
+richer 3D residual effects</p></li>
+</ol>
+</section>
+<section id="relationship-to-newton-vbd-internals">
+<h2>Relationship To Newton/VBD Internals<a class="headerlink" href="#relationship-to-newton-vbd-internals" title="Link to this heading">#</a></h2>
+<p>The current implementation is best described as a Newton-compatible
+differentiable planning wrapper:</p>
+<ul class="simple">
+<li><p>it reuses Newton cable conventions and initialization helpers</p></li>
+<li><p>it follows Newton material semantics</p></li>
+<li><p>it uses a wrapper-side 6D per-segment plastic state</p></li>
+<li><p>it currently reports <code class="docutils literal notranslate"><span class="pre">release_solver</span> <span class="pre">=</span> <span class="pre">fallback_gradient_relaxation</span></code></p></li>
+<li><p>it does not yet inject the 6D plastic state into Newton/VBD solver internals</p></li>
+</ul>
+<p>This means the current experimental claim is supported at the simulation-wrapper
+level, not yet at the solver-core integration level.</p>
+</section>
+<section id="current-risks-and-open-issues">
+<h2>Current Risks And Open Issues<a class="headerlink" href="#current-risks-and-open-issues" title="Link to this heading">#</a></h2>
+<ol class="arabic simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">c_shape</span></code> is now strong, but <code class="docutils literal notranslate"><span class="pre">s_shape</span></code> improvement is still far below the
+ideal <code class="docutils literal notranslate"><span class="pre">20%</span></code> to <code class="docutils literal notranslate"><span class="pre">30%</span></code> target.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">bending_plastic_only</span></code> currently slightly outperforms <code class="docutils literal notranslate"><span class="pre">full</span></code> on <code class="docutils literal notranslate"><span class="pre">c_shape</span></code>,
+which suggests the extra plastic channels are not yet consistently helping
+for simple planar curvature targets.</p></li>
+<li><p>Multi-seed standard deviation is currently near zero for the deterministic
+gradient methods under the phase-2 config. That is reproducible, but it also
+means the current seed variation is not yet revealing much stochastic
+robustness.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">release_solver</span></code> is still the differentiable fallback relaxation, not a
+solver-core Newton/VBD release pass.</p></li>
+</ol>
+</section>
+<section id="next-priorities">
+<h2>Next Priorities<a class="headerlink" href="#next-priorities" title="Link to this heading">#</a></h2>
+<ol class="arabic simple">
+<li><p>Improve the action-to-shape mapping for non-planar and multi-bend targets.</p></li>
+<li><p>Make twist/stretch/shear plastic channels more useful instead of mostly
+relying on bending-driven gains.</p></li>
+<li><p>Run a second sweep targeted specifically at <code class="docutils literal notranslate"><span class="pre">s_shape</span></code> and <code class="docutils literal notranslate"><span class="pre">twist_3d</span></code>.</p></li>
+<li><p>Push more of the release and plastic state update path into actual
+Newton/VBD internals if a stronger solver-level claim is needed.</p></li>
+</ol>
+</section>
+</section>
+
+
+                </article>
+              
+              
+              
+              
+              
+            </div>
+            
+            
+              
+                <dialog id="pst-secondary-sidebar-modal"></dialog>
+                <div id="pst-secondary-sidebar" class="bd-sidebar-secondary bd-toc"><div class="sidebar-secondary-items sidebar-secondary__inner">
+
+
+  <div class="sidebar-secondary-item">
+<div
+    id="pst-page-navigation-heading-2"
+    class="page-toc tocsection onthispage">
+    <i class="fa-solid fa-list"></i> On this page
+  </div>
+  <nav class="bd-toc-nav page-toc" aria-labelledby="pst-page-navigation-heading-2">
+    <ul class="visible nav section-nav flex-column">
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#scope">Scope</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#completed-files">Completed Files</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#core-simulation">Core simulation</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#planning">Planning</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#targets-and-analysis">Targets and analysis</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#experiments-and-configs">Experiments and configs</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tests">Tests</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#audit-and-status-docs">Audit and status docs</a></li>
+</ul>
+</li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#passed-tests">Passed Tests</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#phase-1-smoke-outputs">Phase-1 Smoke Outputs</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#c-shape"><code class="docutils literal notranslate"><span class="pre">c_shape</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#s-shape"><code class="docutils literal notranslate"><span class="pre">s_shape</span></code></a></li>
+</ul>
+</li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#phase-2-stable-configuration">Phase-2 Stable Configuration</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#current-phase-2-output-paths">Current Phase-2 Output Paths</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#regression-and-diagnostics">Regression and diagnostics</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#multi-seed-benchmark">Multi-seed benchmark</a></li>
+</ul>
+</li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#current-phase-2-results">Current Phase-2 Results</a><ul class="visible nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#c-shape-multi-seed-summary"><code class="docutils literal notranslate"><span class="pre">c_shape</span></code> multi-seed summary</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#s-shape-multi-seed-summary"><code class="docutils literal notranslate"><span class="pre">s_shape</span></code> multi-seed summary</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#additional-smoke-checks">Additional smoke checks</a></li>
+</ul>
+</li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#why-the-phase-1-advantage-was-modest">Why The Phase-1 Advantage Was Modest</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#what-the-phase-2-diagnostics-show">What The Phase-2 Diagnostics Show</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#relationship-to-newton-vbd-internals">Relationship To Newton/VBD Internals</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#current-risks-and-open-issues">Current Risks And Open Issues</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#next-priorities">Next Priorities</a></li>
+</ul>
+  </nav></div>
+
+</div></div>
+              
+            
+          </div>
+          <footer class="bd-footer-content">
+            
+          </footer>
+        
+      </main>
+    </div>
+  </div>
+  
+  <!-- Scripts loaded after <body> so the DOM is not blocked -->
+  <script defer src="_static/scripts/bootstrap.js?digest=8878045cc6db502f8baf"></script>
+<script defer src="_static/scripts/pydata-sphinx-theme.js?digest=8878045cc6db502f8baf"></script>
+
+  <footer class="bd-footer">
+<div class="bd-footer__inner bd-page-width">
+  
+    <div class="footer-items__start">
+      
+        <div class="footer-item">
+
+  <p class="copyright">
+    
+      © Copyright 2026, The Newton Developers. Documentation licensed under CC-BY-4.0.
+      <br/>
+    
+  </p>
+</div>
+      
+    </div>
+  
+  
+  
+    <div class="footer-items__end">
+      
+        <div class="footer-item">
+<p class="theme-version">
+  <!-- # L10n: Setting the PST URL as an argument as this does not need to be localized -->
+  Built with the <a href="https://pydata-sphinx-theme.readthedocs.io/en/stable/index.html">PyData Sphinx Theme</a> 0.16.1.
+</p></div>
+      
+    </div>
+  
+</div>
+
+  </footer>
+  </body>
+</html>
