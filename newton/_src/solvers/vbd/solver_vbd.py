@@ -31,6 +31,7 @@ from ...sim import (
     State,
     eval_fk,
 )
+from ...utils.cus_plastic_regularization import regularize_plastic_profile
 from ..flags import SolverNotifyFlags
 from ..solver import SolverBase
 from ..xpbd.kernels import apply_joint_forces
@@ -72,39 +73,41 @@ from .rigid_vbd_kernels import (
     # Iteration kernels
     accumulate_body_body_contacts_per_body,  # Body-body (rigid-rigid) contacts (Gauss-Seidel mode)
     accumulate_body_particle_contacts_per_body,  # Body-particle soft contacts (two-way coupling)
+    # Utility kernels
+    accumulate_plastic_regularization_sums_kernel,
+    apply_rigid_body_differentiable_updates,
     build_body_body_contact_lists,  # Body-body (rigid-rigid) contact adjacency
     build_body_particle_contact_lists,  # Body-particle (rigid-particle) soft-contact adjacency
-    compute_cable_dahl_parameters,  # Cable bending plasticity
+    build_cable_plastic_regularization_active_mask,
+    clear_float_array_kernel,
     combine_rigid_body_transforms_dense_differentiable,
+    compute_cable_dahl_parameters,  # Cable bending plasticity
     compute_joint_drive_torque,  # Per-DOF drive/limit effort estimation
-    compute_rigid_contact_forces,
-    copy_rigid_body_transforms_back,
-    copy_rigid_body_transforms_back_differentiable,
-    copy_rigid_body_transforms_dense_differentiable,
-    # Pre-iteration kernels (rigid AVBD)
-    forward_step_rigid_bodies,
-    forward_step_rigid_bodies_differentiable,
-    apply_rigid_body_differentiable_updates,
     compute_rigid_body_differentiable_increments,
     compute_rigid_body_differentiable_wrenches_dense_color,
-    compute_rigid_body_differentiable_updates_dense_color,
+    compute_rigid_contact_forces,
+    copy_float_array_kernel,
+    copy_rigid_body_transforms_back,
+    copy_rigid_body_transforms_dense_differentiable,
+    copy_vec3_array_kernel,
+    # Pre-iteration kernels (rigid AVBD)
+    finalize_plastic_regularization_kernel,
+    forward_step_rigid_bodies,
+    forward_step_rigid_bodies_differentiable,
+    gaussian_plastic_regularization_kernel,
+    init_cable_plastic_regularization_profile_kernel,
+    proximal_laplacian_plastic_regularization_iteration_kernel,
+    set_joint_kappa_plastic_kernel,  # Set plastic curvature for a joint
     solve_rigid_body,
-    solve_rigid_body_differentiable,
-    solve_rigid_body_differentiable_dense_color,
-    # Post-iteration kernels
     update_body_velocity,
-    update_cable_yield_state,
     update_cable_dahl_state,
+    update_cable_yield_state,
     update_duals_body_body_contacts,  # Body-body (rigid-rigid) contacts (AVBD penalty update)
     update_duals_body_particle_contacts,  # Body-particle soft contacts (AVBD penalty update)
     update_duals_joint,  # Cable joints (AVBD penalty update)
     warmstart_body_body_contacts,  # Body-body (rigid-rigid) contacts (penalty warmstart)
     warmstart_body_particle_contacts,  # Body-particle soft contacts (penalty warmstart)
     warmstart_joints,  # Cable joints (stretch/shear/bend/twist)
-    # Utility kernels
-    copy_float_array_kernel,
-    copy_vec3_array_kernel,
-    set_joint_kappa_plastic_kernel,  # Set plastic curvature for a joint
 )
 from .tri_mesh_collision import (
     TriMeshCollisionDetector,
@@ -112,7 +115,87 @@ from .tri_mesh_collision import (
 )
 
 # Export accumulate_contact_force_and_hessian for legacy collision_legacy.py compatibility
-__all__ = ["SolverVBD"]
+__all__ = ["SolverVBD", "collect_cable_joint_groups", "collect_cable_joint_indices"]
+
+
+def _model_array_numpy(array) -> np.ndarray:
+    """Return a CPU NumPy copy for a Warp model array."""
+    return np.asarray(array.numpy())
+
+
+def collect_cable_joint_indices(model: Model) -> np.ndarray:
+    """Collect all cable joint indices from a model."""
+    if model.joint_count == 0 or model.joint_type is None:
+        return np.zeros(0, dtype=np.int32)
+    joint_type = _model_array_numpy(model.joint_type).astype(np.int32, copy=False)
+    return np.flatnonzero(joint_type == int(JointType.CABLE)).astype(np.int32)
+
+
+def collect_cable_joint_groups(model: Model) -> list[np.ndarray]:
+    """Collect path-ordered cable joint groups for non-branching cable components.
+
+    Connected components whose cable-body graph has nodes with degree greater
+    than two, or closed loops with no endpoints, are skipped to avoid smoothing
+    across ambiguous branches.
+    """
+    cable_joints = collect_cable_joint_indices(model)
+    if cable_joints.size == 0:
+        return []
+    joint_parent = _model_array_numpy(model.joint_parent).astype(np.int32, copy=False)
+    joint_child = _model_array_numpy(model.joint_child).astype(np.int32, copy=False)
+    adjacency: dict[int, list[tuple[int, int]]] = {}
+    for joint in cable_joints:
+        parent = int(joint_parent[int(joint)])
+        child = int(joint_child[int(joint)])
+        adjacency.setdefault(parent, []).append((child, int(joint)))
+        adjacency.setdefault(child, []).append((parent, int(joint)))
+
+    groups: list[np.ndarray] = []
+    visited_nodes: set[int] = set()
+    for start_node in sorted(adjacency):
+        if start_node in visited_nodes:
+            continue
+        stack = [start_node]
+        component_nodes: set[int] = set()
+        component_joints: set[int] = set()
+        while stack:
+            node = stack.pop()
+            if node in component_nodes:
+                continue
+            component_nodes.add(node)
+            for neighbor, joint in adjacency.get(node, []):
+                component_joints.add(joint)
+                if neighbor not in component_nodes:
+                    stack.append(neighbor)
+        visited_nodes.update(component_nodes)
+        if not component_joints:
+            continue
+        degrees = {node: len(adjacency.get(node, [])) for node in component_nodes}
+        if any(degree > 2 for degree in degrees.values()):
+            continue
+        endpoints = sorted(node for node, degree in degrees.items() if degree <= 1)
+        if not endpoints:
+            continue
+        ordered_joints: list[int] = []
+        previous_node: int | None = None
+        current_node = endpoints[0]
+        visited_joints: set[int] = set()
+        while True:
+            next_edges = [
+                (neighbor, joint)
+                for neighbor, joint in adjacency.get(current_node, [])
+                if joint in component_joints and joint not in visited_joints and neighbor != previous_node
+            ]
+            if not next_edges:
+                break
+            next_edges.sort(key=lambda item: item[1])
+            neighbor, joint = next_edges[0]
+            ordered_joints.append(joint)
+            visited_joints.add(joint)
+            previous_node, current_node = current_node, neighbor
+        if len(ordered_joints) == len(component_joints):
+            groups.append(np.asarray(ordered_joints, dtype=np.int32))
+    return groups
 
 
 @wp.kernel
@@ -488,6 +571,22 @@ class SolverVBD(SolverBase):
         rigid_body_particle_contact_buffer_size: int = 256,
         rigid_enable_dahl_friction: bool = False,  # Cable bending plasticity/hysteresis
         rigid_enable_yield_plasticity: bool = False,  # Cable bending yield surface plasticity
+        rigid_enable_plastic_regularization: bool = False,
+        rigid_plastic_regularization_backend: str = "warp",
+        rigid_plastic_regularization_mode: str = "proximal-laplacian",
+        rigid_plastic_regularization_radius: int = 5,
+        rigid_plastic_regularization_sigma: float = 1.5,
+        rigid_plastic_regularization_strength: float = 0.5,
+        rigid_plastic_regularization_lambda: float = 1.0,
+        rigid_plastic_regularization_iterations: int = 4,
+        rigid_plastic_regularization_preserve_integral: bool = True,
+        rigid_plastic_regularization_lobe_aware: bool = False,
+        rigid_plastic_regularization_freeze_z: bool = True,
+        rigid_plastic_regularization_active_region: str = "increment-support",
+        rigid_plastic_regularization_grouping: str = "auto",
+        rigid_plastic_regularization_min_profile_norm: float = 1.0e-12,
+        rigid_plastic_regularization_support_threshold: float = 1.0e-10,
+        rigid_plastic_regularization_support_dilation: int = 5,
     ):
         """
         Args:
@@ -564,6 +663,11 @@ class SolverVBD(SolverBase):
                 specified by ``model.vbd.yield_bend``. Requires ``rigid_enable_dahl_friction=True`` for
                 proper hysteresis behavior. Use with ``integrate_with_external_rigid_solver=True`` for
                 hybrid solver setups.
+            rigid_enable_plastic_regularization: Enable nonlocal smoothing of cable bending plastic curvature
+                after the local yield return mapping and before the next-to-prev plastic state copy.
+                Disabled by default to preserve existing behavior.
+            rigid_plastic_regularization_backend: Regularization implementation backend. Use ``"warp"`` for
+                Newton-native device kernels, ``"cpu"`` for the debug NumPy prototype, or ``"none"`` to disable.
 
         Note:
             - The `integrate_with_external_rigid_solver` argument enables one-way coupling between rigid body and soft body
@@ -623,6 +727,24 @@ class SolverVBD(SolverBase):
             rigid_enable_dahl_friction,
             rigid_enable_yield_plasticity,
         )
+        self._init_plastic_regularization(
+            rigid_enable_plastic_regularization,
+            rigid_plastic_regularization_backend,
+            rigid_plastic_regularization_mode,
+            rigid_plastic_regularization_radius,
+            rigid_plastic_regularization_sigma,
+            rigid_plastic_regularization_strength,
+            rigid_plastic_regularization_lambda,
+            rigid_plastic_regularization_iterations,
+            rigid_plastic_regularization_preserve_integral,
+            rigid_plastic_regularization_lobe_aware,
+            rigid_plastic_regularization_freeze_z,
+            rigid_plastic_regularization_active_region,
+            rigid_plastic_regularization_grouping,
+            rigid_plastic_regularization_min_profile_norm,
+            rigid_plastic_regularization_support_threshold,
+            rigid_plastic_regularization_support_dilation,
+        )
 
         # Rigid-only flag to control whether to update cross-step history
         # (rigid warmstart state such as contact/joint history).
@@ -636,6 +758,116 @@ class SolverVBD(SolverBase):
         # Cached empty arrays for kernels that require wp.array arguments even when counts are zero.
         self._empty_body_q = wp.empty(0, dtype=wp.transform, device=self.device)
         self.joint_drive_tau = wp.zeros(model.joint_dof_count, dtype=wp.float32, device=self.device)
+
+    def _init_plastic_regularization(
+        self,
+        enabled: bool,
+        backend: str,
+        mode: str,
+        radius: int,
+        sigma: float,
+        strength: float,
+        lambda_reg: float,
+        iterations: int,
+        preserve_integral: bool,
+        lobe_aware: bool,
+        freeze_z: bool,
+        active_region: str,
+        grouping: str,
+        min_profile_norm: float,
+        support_threshold: float,
+        support_dilation: int,
+    ) -> None:
+        """Initialize optional cable plastic curvature regularization settings."""
+        self.enable_plastic_regularization = bool(enabled)
+        self.plastic_regularization_backend = str(backend).strip().lower()
+        self.plastic_regularization_mode = str(mode)
+        self.plastic_regularization_radius = max(0, int(radius))
+        self.plastic_regularization_sigma = float(sigma)
+        self.plastic_regularization_strength = float(strength)
+        self.plastic_regularization_lambda = float(lambda_reg)
+        self.plastic_regularization_iterations = max(1, int(iterations))
+        self.plastic_regularization_preserve_integral = bool(preserve_integral)
+        self.plastic_regularization_lobe_aware = bool(lobe_aware)
+        self.plastic_regularization_freeze_z = bool(freeze_z)
+        self.plastic_regularization_active_region = str(active_region)
+        self.plastic_regularization_grouping = str(grouping)
+        self.plastic_regularization_min_profile_norm = max(0.0, float(min_profile_norm))
+        self.plastic_regularization_support_threshold = max(0.0, float(support_threshold))
+        self.plastic_regularization_support_dilation = max(0, int(support_dilation))
+        self.plastic_regularization_joint_groups: list[np.ndarray] = []
+        self.plastic_regularization_warnings: list[str] = []
+        self.last_plastic_regularization_metrics: list[dict[str, Any]] = []
+        self.last_plastic_regularization_applied = False
+        self.plastic_regularization_flat_count = 0
+        self.plastic_regularization_group_count = 0
+        self._plastic_reg_group_joint_indices = None
+        self._plastic_reg_group_ids = None
+        self._plastic_reg_group_local_indices = None
+        self._plastic_reg_group_offsets = None
+        self._plastic_reg_group_lengths = None
+        self._plastic_reg_active_mask = None
+        self._plastic_reg_tmp_a = None
+        self._plastic_reg_tmp_b = None
+        self._plastic_reg_group_active_count = None
+        self._plastic_reg_raw_sum_x = None
+        self._plastic_reg_raw_sum_y = None
+        self._plastic_reg_reg_sum_x = None
+        self._plastic_reg_reg_sum_y = None
+        self._plastic_reg_raw_pos_x = None
+        self._plastic_reg_raw_neg_x = None
+        self._plastic_reg_raw_pos_y = None
+        self._plastic_reg_raw_neg_y = None
+        self._plastic_reg_reg_pos_x = None
+        self._plastic_reg_reg_neg_x = None
+        self._plastic_reg_reg_pos_y = None
+        self._plastic_reg_reg_neg_y = None
+        if not self.enable_plastic_regularization:
+            return
+        backend_norm = self.plastic_regularization_backend
+        if backend_norm not in {"none", "cpu", "warp"}:
+            raise ValueError("rigid_plastic_regularization_backend must be 'none', 'cpu', or 'warp'")
+        if backend_norm == "none":
+            self.enable_plastic_regularization = False
+            return
+        mode_norm = self.plastic_regularization_mode.strip().lower()
+        supported = {"none", "gaussian-profile", "gaussian-increment", "proximal-laplacian", "proximal-biharmonic"}
+        if mode_norm not in supported:
+            raise ValueError(f"unsupported rigid_plastic_regularization_mode {self.plastic_regularization_mode!r}")
+        if mode_norm == "none":
+            self.enable_plastic_regularization = False
+            return
+        if backend_norm == "warp" and mode_norm == "proximal-biharmonic":
+            self.plastic_regularization_warnings.append(
+                "proximal-biharmonic is CPU-only in this prototype; falling back to CPU backend"
+            )
+            backend_norm = "cpu"
+            self.plastic_regularization_backend = backend_norm
+        if not self.enable_yield_plasticity:
+            self.enable_plastic_regularization = False
+            self.plastic_regularization_warnings.append("yield plasticity is disabled; plastic regularization disabled")
+            return
+        if self._differentiable_runtime_parameter_mode:
+            self.enable_plastic_regularization = False
+            self.plastic_regularization_warnings.append(
+                "plastic regularization is disabled for differentiable runtime mode"
+            )
+            return
+        grouping_norm = self.plastic_regularization_grouping.strip().lower()
+        if grouping_norm not in {"auto", "contiguous"}:
+            raise ValueError("rigid_plastic_regularization_grouping must be 'auto' or 'contiguous'")
+        groups = collect_cable_joint_groups(self.model) if grouping_norm == "auto" else []
+        if grouping_norm == "contiguous":
+            cable_joints = collect_cable_joint_indices(self.model)
+            if cable_joints.size:
+                groups = [cable_joints]
+        if not groups:
+            self.enable_plastic_regularization = False
+            self.plastic_regularization_warnings.append("no non-branching cable joint groups found; disabled")
+            return
+        self.plastic_regularization_joint_groups = groups
+        if backend_norm == "warp":
+            self._init_plastic_regularization_warp_buffers(groups)
 
     def _init_particle_system(
         self,
@@ -1151,6 +1383,403 @@ class SolverVBD(SolverBase):
             ],
             device=self.device,
         )
+
+    def _init_plastic_regularization_warp_buffers(self, groups: list[np.ndarray]) -> None:
+        """Allocate flattened cable group metadata and temporary buffers for the Warp backend."""
+        flat_joints: list[int] = []
+        flat_group_ids: list[int] = []
+        flat_local_indices: list[int] = []
+        group_offsets: list[int] = []
+        group_lengths: list[int] = []
+        offset = 0
+        for group_index, group in enumerate(groups):
+            group_indices = np.asarray(group, dtype=np.int32)
+            if group_indices.size == 0:
+                continue
+            group_offsets.append(offset)
+            group_lengths.append(int(group_indices.size))
+            for local_index, joint_index in enumerate(group_indices):
+                flat_joints.append(int(joint_index))
+                flat_group_ids.append(group_index)
+                flat_local_indices.append(local_index)
+            offset += int(group_indices.size)
+        if not flat_joints:
+            self.enable_plastic_regularization = False
+            self.plastic_regularization_warnings.append("no cable joints in regularization groups; disabled")
+            return
+        self.plastic_regularization_flat_count = len(flat_joints)
+        self.plastic_regularization_group_count = len(group_lengths)
+        self._plastic_reg_group_joint_indices = wp.array(flat_joints, dtype=int, device=self.device)
+        self._plastic_reg_group_ids = wp.array(flat_group_ids, dtype=int, device=self.device)
+        self._plastic_reg_group_local_indices = wp.array(flat_local_indices, dtype=int, device=self.device)
+        self._plastic_reg_group_offsets = wp.array(group_offsets, dtype=int, device=self.device)
+        self._plastic_reg_group_lengths = wp.array(group_lengths, dtype=int, device=self.device)
+        self._plastic_reg_active_mask = wp.zeros(self.model.joint_count, dtype=int, device=self.device)
+        self._plastic_reg_tmp_a = wp.zeros(self.model.joint_count, dtype=wp.vec3, device=self.device)
+        self._plastic_reg_tmp_b = wp.zeros(self.model.joint_count, dtype=wp.vec3, device=self.device)
+        group_count = self.plastic_regularization_group_count
+        self._plastic_reg_group_active_count = wp.zeros(group_count, dtype=float, device=self.device)
+        self._plastic_reg_raw_sum_x = wp.zeros(group_count, dtype=float, device=self.device)
+        self._plastic_reg_raw_sum_y = wp.zeros(group_count, dtype=float, device=self.device)
+        self._plastic_reg_reg_sum_x = wp.zeros(group_count, dtype=float, device=self.device)
+        self._plastic_reg_reg_sum_y = wp.zeros(group_count, dtype=float, device=self.device)
+        self._plastic_reg_raw_pos_x = wp.zeros(group_count, dtype=float, device=self.device)
+        self._plastic_reg_raw_neg_x = wp.zeros(group_count, dtype=float, device=self.device)
+        self._plastic_reg_raw_pos_y = wp.zeros(group_count, dtype=float, device=self.device)
+        self._plastic_reg_raw_neg_y = wp.zeros(group_count, dtype=float, device=self.device)
+        self._plastic_reg_reg_pos_x = wp.zeros(group_count, dtype=float, device=self.device)
+        self._plastic_reg_reg_neg_x = wp.zeros(group_count, dtype=float, device=self.device)
+        self._plastic_reg_reg_pos_y = wp.zeros(group_count, dtype=float, device=self.device)
+        self._plastic_reg_reg_neg_y = wp.zeros(group_count, dtype=float, device=self.device)
+
+    def _plastic_regularization_active_mask(self, old_profile: np.ndarray, raw_profile: np.ndarray) -> np.ndarray:
+        """Build the active joint mask for one cable plastic regularization group."""
+        count = int(raw_profile.shape[0])
+        region = self.plastic_regularization_active_region.strip().lower()
+        if region == "all":
+            return np.ones(count, dtype=bool)
+        if region == "plastic-support":
+            values = np.linalg.norm(raw_profile[:, :2], axis=1)
+        elif region in {"increment-support", "yielded-support-if-available"}:
+            values = np.linalg.norm(raw_profile[:, :2] - old_profile[:, :2], axis=1)
+        else:
+            raise ValueError(
+                "rigid_plastic_regularization_active_region must be one of "
+                "'all', 'plastic-support', 'increment-support', or 'yielded-support-if-available'"
+            )
+        active = values > self.plastic_regularization_support_threshold
+        if not np.any(active):
+            return active
+        dilation = self.plastic_regularization_support_dilation
+        if dilation <= 0:
+            return active
+        dilated = active.copy()
+        for idx in np.flatnonzero(active):
+            lo = max(0, int(idx) - dilation)
+            hi = min(count, int(idx) + dilation + 1)
+            dilated[lo:hi] = True
+        return dilated
+
+    def _preserve_bending_integrals(
+        self,
+        raw_profile: np.ndarray,
+        regularized_profile: np.ndarray,
+        active: np.ndarray,
+    ) -> np.ndarray:
+        """Preserve active-region bend integrals for both bending components."""
+        out = np.array(regularized_profile, dtype=np.float64, copy=True)
+        if not np.any(active):
+            return out
+        eps = 1.0e-12
+        for axis in (0, 1):
+            raw_axis = raw_profile[:, axis]
+            reg_axis = out[:, axis]
+            if self.plastic_regularization_lobe_aware:
+                for positive in (True, False):
+                    if positive:
+                        raw_mask = active & (raw_axis > eps)
+                        reg_mask = active & (reg_axis > eps)
+                    else:
+                        raw_mask = active & (raw_axis < -eps)
+                        reg_mask = active & (reg_axis < -eps)
+                    raw_sum = float(np.sum(raw_axis[raw_mask]))
+                    reg_sum = float(np.sum(reg_axis[reg_mask]))
+                    if abs(raw_sum) > eps and abs(reg_sum) > eps:
+                        out[reg_mask, axis] *= raw_sum / reg_sum
+            else:
+                raw_sum = float(np.sum(raw_axis[active]))
+                reg_sum = float(np.sum(reg_axis[active]))
+                if abs(raw_sum) > eps and abs(reg_sum) > eps:
+                    out[active, axis] *= raw_sum / reg_sum
+                elif abs(raw_sum) <= eps:
+                    out[active, axis] -= float(np.mean(out[active, axis]))
+        return out
+
+    def _write_joint_kappa_plastic_next_numpy(self, profile: np.ndarray) -> None:
+        """Copy a full NumPy plastic profile into the next plastic curvature buffer."""
+        clean = np.asarray(profile, dtype=np.float32).copy()
+        if clean.ndim != 2 or clean.shape[1] != 3:
+            raise ValueError("plastic profile must have shape (joint_count, 3)")
+        if self.plastic_regularization_freeze_z:
+            clean[:, 2] = 0.0
+        tmp = wp.array(clean, dtype=wp.vec3, device=self.device)
+        wp.launch(
+            kernel=copy_vec3_array_kernel,
+            inputs=[tmp],
+            outputs=[self.joint_kappa_plastic_next],
+            dim=self.model.joint_count,
+            device=self.device,
+        )
+        wp.synchronize_stream(self.device)
+
+    def _regularize_cable_plastic_curvature(self) -> None:
+        """Regularize cable plastic curvature after local return mapping."""
+        self.last_plastic_regularization_applied = False
+        self.last_plastic_regularization_metrics = []
+        if not self.enable_plastic_regularization or not self.enable_yield_plasticity:
+            return
+        if not self.plastic_regularization_joint_groups:
+            return
+        if self.plastic_regularization_backend == "warp":
+            self._regularize_cable_plastic_curvature_warp()
+            return
+
+        old_full = np.asarray(self.joint_kappa_plastic_prev.numpy(), dtype=np.float64)
+        raw_full = np.asarray(self.joint_kappa_plastic_next.numpy(), dtype=np.float64)
+        regularized_full = raw_full.copy()
+        any_applied = False
+        for group_index, group in enumerate(self.plastic_regularization_joint_groups):
+            group_indices = np.asarray(group, dtype=np.int32)
+            old_group = old_full[group_indices]
+            raw_group = raw_full[group_indices]
+            if np.linalg.norm(raw_group[:, :2]) <= self.plastic_regularization_min_profile_norm:
+                continue
+            active = self._plastic_regularization_active_mask(old_group, raw_group)
+            if not np.any(active):
+                continue
+            reg_group, metrics = regularize_plastic_profile(
+                old_group,
+                raw_group,
+                mode=self.plastic_regularization_mode,
+                bend_axis="y",
+                radius=self.plastic_regularization_radius,
+                sigma=self.plastic_regularization_sigma,
+                strength=self.plastic_regularization_strength,
+                lambda_reg=self.plastic_regularization_lambda,
+                iterations=self.plastic_regularization_iterations,
+                preserve_integral=False,
+                lobe_aware=self.plastic_regularization_lobe_aware,
+                active_mask=active,
+            )
+            if self.plastic_regularization_preserve_integral:
+                reg_group = self._preserve_bending_integrals(raw_group, reg_group, active)
+            if self.plastic_regularization_freeze_z:
+                reg_group[:, 2] = 0.0
+            regularized_full[group_indices] = reg_group
+            delta = reg_group - raw_group
+            self.last_plastic_regularization_metrics.append(
+                {
+                    "group_index": group_index,
+                    "joint_count": int(group_indices.size),
+                    "active_count": int(np.count_nonzero(active)),
+                    "raw_norm": float(np.linalg.norm(raw_group[:, :2])),
+                    "regularized_norm": float(np.linalg.norm(reg_group[:, :2])),
+                    "delta_norm": float(np.linalg.norm(delta[:, :2])),
+                    "delta_max": float(np.max(np.abs(delta[:, :2]))) if delta.size else 0.0,
+                    "integral_change_x": float(np.sum(reg_group[:, 0] - raw_group[:, 0])),
+                    "integral_change_y": float(np.sum(reg_group[:, 1] - raw_group[:, 1])),
+                    "kappa_z_max": float(np.max(np.abs(reg_group[:, 2]))) if reg_group.size else 0.0,
+                    "utility_integral_change": float(metrics.get("integral_change", 0.0)),
+                }
+            )
+            any_applied = True
+        if not any_applied:
+            return
+        if self.plastic_regularization_freeze_z:
+            regularized_full[:, 2] = 0.0
+        self._write_joint_kappa_plastic_next_numpy(regularized_full)
+        self.last_plastic_regularization_applied = True
+
+    def _plastic_regularization_active_region_code(self) -> int:
+        region = self.plastic_regularization_active_region.strip().lower()
+        if region == "all":
+            return 0
+        if region == "plastic-support":
+            return 1
+        if region == "increment-support":
+            return 2
+        if region == "yielded-support-if-available":
+            return 3
+        raise ValueError(
+            "rigid_plastic_regularization_active_region must be one of "
+            "'all', 'plastic-support', 'increment-support', or 'yielded-support-if-available'"
+        )
+
+    def _plastic_regularization_mode_code(self) -> int:
+        mode = self.plastic_regularization_mode.strip().lower()
+        if mode == "gaussian-profile":
+            return 1
+        if mode == "gaussian-increment":
+            return 2
+        if mode == "proximal-laplacian":
+            return 3
+        raise ValueError(f"mode {self.plastic_regularization_mode!r} is not supported by the Warp backend")
+
+    def _clear_plastic_regularization_group_sums(self) -> None:
+        arrays = [
+            self._plastic_reg_group_active_count,
+            self._plastic_reg_raw_sum_x,
+            self._plastic_reg_raw_sum_y,
+            self._plastic_reg_reg_sum_x,
+            self._plastic_reg_reg_sum_y,
+            self._plastic_reg_raw_pos_x,
+            self._plastic_reg_raw_neg_x,
+            self._plastic_reg_raw_pos_y,
+            self._plastic_reg_raw_neg_y,
+            self._plastic_reg_reg_pos_x,
+            self._plastic_reg_reg_neg_x,
+            self._plastic_reg_reg_pos_y,
+            self._plastic_reg_reg_neg_y,
+        ]
+        for array in arrays:
+            wp.launch(
+                kernel=clear_float_array_kernel,
+                outputs=[array],
+                dim=self.plastic_regularization_group_count,
+                device=self.device,
+            )
+
+    def _regularize_cable_plastic_curvature_warp(self) -> None:
+        """Regularize cable plastic curvature with device-side Warp kernels."""
+        if self.plastic_regularization_flat_count <= 0:
+            return
+        mode_code = self._plastic_regularization_mode_code()
+        flat_dim = self.plastic_regularization_flat_count
+        freeze_z = int(self.plastic_regularization_freeze_z)
+        wp.launch(
+            kernel=build_cable_plastic_regularization_active_mask,
+            inputs=[
+                self._plastic_reg_group_joint_indices,
+                self._plastic_reg_group_ids,
+                self._plastic_reg_group_local_indices,
+                self._plastic_reg_group_offsets,
+                self._plastic_reg_group_lengths,
+                self.joint_kappa_plastic_prev,
+                self.joint_kappa_plastic_next,
+                self._plastic_reg_active_mask,
+                self._plastic_regularization_active_region_code(),
+                self.plastic_regularization_support_threshold,
+                self.plastic_regularization_support_dilation,
+            ],
+            dim=flat_dim,
+            device=self.device,
+        )
+        wp.launch(
+            kernel=init_cable_plastic_regularization_profile_kernel,
+            inputs=[
+                self._plastic_reg_group_joint_indices,
+                self.joint_kappa_plastic_next,
+                self._plastic_reg_tmp_a,
+                self._plastic_reg_tmp_b,
+                freeze_z,
+            ],
+            dim=flat_dim,
+            device=self.device,
+        )
+
+        source_profile = self._plastic_reg_tmp_a
+        if mode_code in (1, 2):
+            wp.launch(
+                kernel=gaussian_plastic_regularization_kernel,
+                inputs=[
+                    self._plastic_reg_group_joint_indices,
+                    self._plastic_reg_group_ids,
+                    self._plastic_reg_group_local_indices,
+                    self._plastic_reg_group_offsets,
+                    self._plastic_reg_group_lengths,
+                    self.joint_kappa_plastic_prev,
+                    self.joint_kappa_plastic_next,
+                    self._plastic_reg_active_mask,
+                    self._plastic_reg_tmp_a,
+                    mode_code,
+                    self.plastic_regularization_radius,
+                    self.plastic_regularization_sigma,
+                    self.plastic_regularization_strength,
+                    freeze_z,
+                ],
+                dim=flat_dim,
+                device=self.device,
+            )
+            source_profile = self._plastic_reg_tmp_a
+        elif mode_code == 3:
+            src = self._plastic_reg_tmp_a
+            dst = self._plastic_reg_tmp_b
+            for _ in range(self.plastic_regularization_iterations):
+                wp.launch(
+                    kernel=proximal_laplacian_plastic_regularization_iteration_kernel,
+                    inputs=[
+                        self._plastic_reg_group_joint_indices,
+                        self._plastic_reg_group_ids,
+                        self._plastic_reg_group_local_indices,
+                        self._plastic_reg_group_offsets,
+                        self._plastic_reg_group_lengths,
+                        self.joint_kappa_plastic_next,
+                        self._plastic_reg_active_mask,
+                        src,
+                        dst,
+                        self.plastic_regularization_lambda,
+                        freeze_z,
+                    ],
+                    dim=flat_dim,
+                    device=self.device,
+                )
+                src, dst = dst, src
+            source_profile = src
+
+        self._clear_plastic_regularization_group_sums()
+        wp.launch(
+            kernel=accumulate_plastic_regularization_sums_kernel,
+            inputs=[
+                self._plastic_reg_group_joint_indices,
+                self._plastic_reg_group_ids,
+                self.joint_kappa_plastic_next,
+                source_profile,
+                self._plastic_reg_active_mask,
+                self._plastic_reg_group_active_count,
+                self._plastic_reg_raw_sum_x,
+                self._plastic_reg_raw_sum_y,
+                self._plastic_reg_reg_sum_x,
+                self._plastic_reg_reg_sum_y,
+                self._plastic_reg_raw_pos_x,
+                self._plastic_reg_raw_neg_x,
+                self._plastic_reg_raw_pos_y,
+                self._plastic_reg_raw_neg_y,
+                self._plastic_reg_reg_pos_x,
+                self._plastic_reg_reg_neg_x,
+                self._plastic_reg_reg_pos_y,
+                self._plastic_reg_reg_neg_y,
+                int(self.plastic_regularization_lobe_aware),
+            ],
+            dim=flat_dim,
+            device=self.device,
+        )
+        wp.launch(
+            kernel=finalize_plastic_regularization_kernel,
+            inputs=[
+                self._plastic_reg_group_joint_indices,
+                self._plastic_reg_group_ids,
+                self.joint_kappa_plastic_next,
+                source_profile,
+                self._plastic_reg_active_mask,
+                self._plastic_reg_group_active_count,
+                self._plastic_reg_raw_sum_x,
+                self._plastic_reg_raw_sum_y,
+                self._plastic_reg_reg_sum_x,
+                self._plastic_reg_reg_sum_y,
+                self._plastic_reg_raw_pos_x,
+                self._plastic_reg_raw_neg_x,
+                self._plastic_reg_raw_pos_y,
+                self._plastic_reg_raw_neg_y,
+                self._plastic_reg_reg_pos_x,
+                self._plastic_reg_reg_neg_x,
+                self._plastic_reg_reg_pos_y,
+                self._plastic_reg_reg_neg_y,
+                int(self.plastic_regularization_preserve_integral),
+                int(self.plastic_regularization_lobe_aware),
+                freeze_z,
+            ],
+            dim=flat_dim,
+            device=self.device,
+        )
+        self.last_plastic_regularization_applied = True
+        self.last_plastic_regularization_metrics = [
+            {
+                "backend": "warp",
+                "mode": self.plastic_regularization_mode,
+                "group_count": self.plastic_regularization_group_count,
+                "flat_joint_count": self.plastic_regularization_flat_count,
+            }
+        ]
 
     def _refresh_runtime_parameter_state(self) -> None:
         self._refresh_kinematic_state()
@@ -3538,6 +4167,7 @@ class SolverVBD(SolverBase):
                     device=self.device,
                 )
             if not self._differentiable_runtime_parameter_mode:
+                self._regularize_cable_plastic_curvature()
                 wp.launch(
                     kernel=copy_vec3_array_kernel,
                     inputs=[self.joint_kappa_plastic_next],

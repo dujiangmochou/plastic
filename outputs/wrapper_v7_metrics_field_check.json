@@ -1,9 +1,0 @@
-{
-  "input_dir": "outputs/wrapper_v7_benchmark",
-  "num_files": 13,
-  "num_missing": 0,
-  "num_forbidden": 0,
-  "missing": [],
-  "forbidden": [],
-  "passed": true
-}

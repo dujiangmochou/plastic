@@ -58,12 +58,26 @@ from ._src.utils.cable import (  # noqa: E402
     create_straight_cable_points,
     create_straight_cable_points_and_quaternions,
 )
+from ._src.utils.cus_plastic_regularization import (  # noqa: E402
+    compute_regularization_metrics,
+    proximal_biharmonic_regularize_profile,
+    proximal_laplacian_regularize_profile,
+    regularize_plastic_profile,
+    smooth_plastic_increment,
+    smooth_plastic_profile,
+)
 
 __all__ += [
+    "compute_regularization_metrics",
     "create_cable_stiffness_from_elastic_moduli",
     "create_parallel_transport_cable_quaternions",
     "create_straight_cable_points",
     "create_straight_cable_points_and_quaternions",
+    "proximal_biharmonic_regularize_profile",
+    "proximal_laplacian_regularize_profile",
+    "regularize_plastic_profile",
+    "smooth_plastic_increment",
+    "smooth_plastic_profile",
 ]
 
 # ==================================================================================

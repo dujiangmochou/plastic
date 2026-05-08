@@ -1,7 +1,0 @@
-interface_name,classification,recommended_role,can_be_called_directly,forward_only,differentiable_verified,supports_plastic_rest_curvature,risks
-newton.ModelBuilder.add_rod,C_adapter_needed_candidate,rollout_backend,True,False,False,False,Public builder accepts rod material params but not wrapper DLOState directly; shear stiffness is an API bridge.
-newton.solvers.SolverVBD,B_direct_forward_only_candidate,evaluation_backend,True,True,False,True,"Warp/VBD can run under Tape in some workflows, but cable plastic curvature path was not verified differentiable here."
-SolverVBD.set_joint_plastic_curvature,B_direct_forward_only_candidate,evaluation_backend,True,True,False,True,Setter launches Warp kernel and uses detached Python floats in current adapter; not differentiable to torch plastic_state.
-newton.utils.create_straight_cable_points_and_quaternions,B_direct_forward_only_candidate,sanity_check_only,True,True,False,False,Utility only; no release/energy solve.
-DifferentiableVBDDLOWrapper.simulate_newton_vbd_release_forward,B_direct_forward_only_candidate,sanity_check_only,True,True,False,True,"Uses detach/numpy and Newton forward; suitable for sanity check, not torch autograd optimization."
-simulate_release_relaxation,A_direct_differentiable_candidate,release_solver,True,False,True,True,"Differentiable guarantee applies to wrapper proxy/fallback, not Newton/VBD forward branch."

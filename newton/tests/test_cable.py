@@ -20,16 +20,16 @@ import numpy as np
 import warp as wp
 
 import newton
-from scripts.diagnose_cable_runtime_gradients import run_runtime_gradient_diagnostic
 from newton._src.sim import JointType
-from newton._src.solvers.vbd.solver_vbd import _update_effective_inv_mass_inertia_from_body_mass
 from newton._src.solvers.vbd.rigid_vbd_kernels import (
     compute_cable_bending_return_mapping,
     compute_cable_bending_return_mapping_anisotropic,
     evaluate_joint_force_hessian,
     project_cable_bending_elastic_kappa,
 )
+from newton._src.solvers.vbd.solver_vbd import _update_effective_inv_mass_inertia_from_body_mass
 from newton.tests.unittest_utils import add_function_test, get_test_devices
+from scripts.diagnose_cable_runtime_gradients import run_runtime_gradient_diagnostic
 
 devices = get_test_devices()
 
@@ -5073,6 +5073,81 @@ def _strict_local_cable_joint_stiffness_ad_fd_impl(test: unittest.TestCase, devi
     test.assertLess(rel_bend, 5.0e-3, msg=f"Local bend AD-vs-FD mismatch: {analytic_bend=} {fd_bend=}")
 
 
+def _cable_plastic_regularization_impl(test: unittest.TestCase, device):
+    """Solver-level plastic regularization should match the pynewton cable path."""
+    spike_profile = np.zeros((5, 3), dtype=np.float64)
+    spike_profile[2, 1] = 1.0
+    spike_profile[2, 2] = 0.25
+    smoothed = newton.utils.smooth_plastic_profile(
+        spike_profile,
+        radius=2,
+        sigma=1.0,
+        strength=0.5,
+        bend_axis="y",
+        preserve_integral=True,
+    )
+    test.assertEqual(smoothed.shape, spike_profile.shape)
+    test.assertTrue(np.isfinite(smoothed).all())
+    np.testing.assert_allclose(np.sum(smoothed[:, 1]), np.sum(spike_profile[:, 1]), atol=1.0e-12)
+    np.testing.assert_allclose(smoothed[:, 2], 0.0, atol=1.0e-12)
+
+    builder = newton.ModelBuilder()
+    newton.solvers.SolverVBD.register_custom_attributes(builder)
+    points, quats = newton.utils.create_straight_cable_points_and_quaternions(
+        start=wp.vec3(0.0, 0.0, 0.2),
+        direction=wp.vec3(1.0, 0.0, 0.0),
+        length=0.5,
+        num_segments=5,
+    )
+    builder.add_rod(
+        positions=points,
+        quaternions=quats,
+        radius=0.01,
+        bend_stiffness=50.0,
+        stretch_stiffness=1.0e4,
+        yield_bend=0.05,
+        plastic_flow_rate=1.0,
+        wrap_in_articulation=True,
+    )
+    builder.color()
+    model = builder.finalize(device=device)
+    solver = newton.solvers.SolverVBD(
+        model,
+        iterations=1,
+        rigid_enable_yield_plasticity=True,
+        rigid_enable_plastic_regularization=True,
+        rigid_plastic_regularization_backend="warp",
+        rigid_plastic_regularization_mode="gaussian-profile",
+        rigid_plastic_regularization_active_region="all",
+        rigid_plastic_regularization_radius=1,
+        rigid_plastic_regularization_sigma=1.0,
+        rigid_plastic_regularization_strength=1.0,
+        rigid_plastic_regularization_preserve_integral=False,
+    )
+
+    from newton._src.solvers.vbd.solver_vbd import (  # noqa: PLC0415
+        collect_cable_joint_groups,
+        collect_cable_joint_indices,
+    )
+
+    cable_indices = collect_cable_joint_indices(model)
+    groups = collect_cable_joint_groups(model)
+    test.assertTrue(solver.enable_plastic_regularization)
+    test.assertEqual(len(groups), 1)
+    np.testing.assert_array_equal(groups[0], cable_indices)
+
+    raw = np.zeros((model.joint_count, 3), dtype=np.float32)
+    raw[int(cable_indices[1]), 1] = 1.0
+    raw[int(cable_indices[1]), 2] = 0.5
+    solver.joint_kappa_plastic_next.assign(raw)
+    solver._regularize_cable_plastic_curvature()
+    out = solver.joint_kappa_plastic_next.numpy()
+    test.assertTrue(solver.last_plastic_regularization_applied)
+    test.assertLess(float(np.max(out[:, 1])), 1.0)
+    test.assertGreater(float(np.count_nonzero(np.abs(out[:, 1]) > 1.0e-6)), 1.0)
+    np.testing.assert_allclose(out[:, 2], 0.0, atol=1.0e-7)
+
+
 def _cable_yield_return_mapping_impl(test: unittest.TestCase, device):
     """Cable yield plasticity should project the bend vector radially, not per-axis."""
     kappa_trial = wp.array([wp.vec3(1.0, 1.0, 0.2)], dtype=wp.vec3, device=device)
@@ -5998,6 +6073,12 @@ add_function_test(
     TestCable,
     "test_strict_local_cable_joint_stiffness_ad_fd",
     _strict_local_cable_joint_stiffness_ad_fd_impl,
+    devices=["cpu"],
+)
+add_function_test(
+    TestCable,
+    "test_cable_plastic_regularization",
+    _cable_plastic_regularization_impl,
     devices=["cpu"],
 )
 add_function_test(

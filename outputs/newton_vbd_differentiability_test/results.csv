@@ -1,2 +1,0 @@
-solver,can_forward,can_backward,grad_exists,grad_finite,finite_difference_checked,finite_difference_relative_error,differentiability_status,failure_reason,runtime_sec
-newton_vbd_forward,True,False,False,False,False,,forward_only,element 0 of tensors does not require grad and does not have a grad_fn,0.3997583479977038

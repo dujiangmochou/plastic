@@ -1,4 +1,0 @@
-block,num_checked,num_pass,num_near_zero_ok,num_mismatch,mean_abs_error,max_abs_error,median_relative_error,suspected_source
-sequential_bend_amplitude,2,2,0,0,1.9421220187609833e-10,2.1088863988438789e-10,9.87882906764195e-11,release_relaxation_or_projection
-sequential_bend_center,2,2,0,0,3.5768721318163443e-10,6.497167248653568e-10,1.3095134617639015e-10,release_relaxation_or_projection
-sequential_bend_width,2,2,0,0,1.8885354391429132e-10,2.316504765786931e-10,2.1498852032448005e-10,release_relaxation_or_projection

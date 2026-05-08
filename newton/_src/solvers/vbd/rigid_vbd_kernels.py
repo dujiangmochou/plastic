@@ -13,6 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# ruff: noqa: RUF059
+
 """
 Rigid body VBD solver kernels and utilities.
 
@@ -4777,3 +4779,346 @@ def copy_vec3_array_kernel(
 ):
     i = wp.tid()
     dst[i] = src[i]
+
+
+@wp.kernel
+def clear_float_array_kernel(
+    dst: wp.array(dtype=float),
+):
+    i = wp.tid()
+    dst[i] = 0.0
+
+
+@wp.kernel
+def build_cable_plastic_regularization_active_mask(
+    flat_joint_indices: wp.array(dtype=int),
+    flat_group_ids: wp.array(dtype=int),
+    flat_local_indices: wp.array(dtype=int),
+    group_offsets: wp.array(dtype=int),
+    group_lengths: wp.array(dtype=int),
+    joint_kappa_plastic_prev: wp.array(dtype=wp.vec3),
+    joint_kappa_plastic_next: wp.array(dtype=wp.vec3),
+    active_mask: wp.array(dtype=int),
+    active_region: int,
+    support_threshold: float,
+    support_dilation: int,
+):
+    """Build a dilated active mask for cable plastic regularization.
+
+    active_region:
+      0: all
+      1: plastic support
+      2: increment support
+      3: yielded support fallback, currently increment support
+    """
+    tid = wp.tid()
+    j = flat_joint_indices[tid]
+    group = flat_group_ids[tid]
+    local = flat_local_indices[tid]
+    offset = group_offsets[group]
+    length = group_lengths[group]
+
+    active = int(0)
+    if active_region == 0:
+        active = int(1)
+    else:
+        dilation = int(support_dilation)
+        if dilation < 0:
+            dilation = int(0)
+        d = int(-dilation)
+        while d <= dilation:
+            nlocal = local + d
+            if nlocal >= 0 and nlocal < length:
+                nj = flat_joint_indices[offset + nlocal]
+                old_v = joint_kappa_plastic_prev[nj]
+                raw_v = joint_kappa_plastic_next[nj]
+                measure = float(0.0)
+                if active_region == 1:
+                    measure = wp.max(wp.abs(raw_v[0]), wp.abs(raw_v[1]))
+                else:
+                    dx = raw_v[0] - old_v[0]
+                    dy = raw_v[1] - old_v[1]
+                    measure = wp.max(wp.abs(dx), wp.abs(dy))
+                if measure > support_threshold:
+                    active = int(1)
+            d += 1
+    active_mask[j] = active
+
+
+@wp.kernel
+def init_cable_plastic_regularization_profile_kernel(
+    flat_joint_indices: wp.array(dtype=int),
+    joint_kappa_plastic_next: wp.array(dtype=wp.vec3),
+    tmp_a: wp.array(dtype=wp.vec3),
+    tmp_b: wp.array(dtype=wp.vec3),
+    freeze_z: int,
+):
+    tid = wp.tid()
+    j = flat_joint_indices[tid]
+    v = joint_kappa_plastic_next[j]
+    if freeze_z != 0:
+        v = wp.vec3(v[0], v[1], 0.0)
+    tmp_a[j] = v
+    tmp_b[j] = v
+
+
+@wp.kernel
+def gaussian_plastic_regularization_kernel(
+    flat_joint_indices: wp.array(dtype=int),
+    flat_group_ids: wp.array(dtype=int),
+    flat_local_indices: wp.array(dtype=int),
+    group_offsets: wp.array(dtype=int),
+    group_lengths: wp.array(dtype=int),
+    joint_kappa_plastic_prev: wp.array(dtype=wp.vec3),
+    joint_kappa_plastic_next: wp.array(dtype=wp.vec3),
+    active_mask: wp.array(dtype=int),
+    regularized_profile: wp.array(dtype=wp.vec3),
+    mode: int,
+    radius: int,
+    sigma: float,
+    strength: float,
+    freeze_z: int,
+):
+    """Apply one-pass Gaussian profile/increment smoothing inside cable groups.
+
+    mode 1: gaussian-profile
+    mode 2: gaussian-increment
+    """
+    tid = wp.tid()
+    j = flat_joint_indices[tid]
+    raw_v = joint_kappa_plastic_next[j]
+    if active_mask[j] == 0:
+        if freeze_z != 0:
+            raw_v = wp.vec3(raw_v[0], raw_v[1], 0.0)
+        regularized_profile[j] = raw_v
+        return
+
+    group = flat_group_ids[tid]
+    local = flat_local_indices[tid]
+    offset = group_offsets[group]
+    length = group_lengths[group]
+    radius_i = int(radius)
+    if radius_i < 0:
+        radius_i = int(0)
+    sigma_f = float(sigma)
+    if sigma_f <= 1.0e-12:
+        sigma_f = 1.0e-12
+    strength_f = wp.clamp(strength, 0.0, 1.0)
+
+    sum_x = float(0.0)
+    sum_y = float(0.0)
+    weight_sum = float(0.0)
+    d = int(-radius_i)
+    while d <= radius_i:
+        nlocal = local + d
+        if nlocal >= 0 and nlocal < length:
+            nj = flat_joint_indices[offset + nlocal]
+            if active_mask[nj] != 0:
+                dist = float(d)
+                w = wp.exp(-0.5 * (dist / sigma_f) * (dist / sigma_f))
+                if mode == 2:
+                    old_n = joint_kappa_plastic_prev[nj]
+                    raw_n = joint_kappa_plastic_next[nj]
+                    sum_x += w * (raw_n[0] - old_n[0])
+                    sum_y += w * (raw_n[1] - old_n[1])
+                else:
+                    raw_n = joint_kappa_plastic_next[nj]
+                    sum_x += w * raw_n[0]
+                    sum_y += w * raw_n[1]
+                weight_sum += w
+        d += 1
+
+    out_v = raw_v
+    if weight_sum > 0.0:
+        if mode == 2:
+            old_v = joint_kappa_plastic_prev[j]
+            dx = raw_v[0] - old_v[0]
+            dy = raw_v[1] - old_v[1]
+            smooth_dx = sum_x / weight_sum
+            smooth_dy = sum_y / weight_sum
+            out_v = wp.vec3(
+                old_v[0] + (1.0 - strength_f) * dx + strength_f * smooth_dx,
+                old_v[1] + (1.0 - strength_f) * dy + strength_f * smooth_dy,
+                raw_v[2],
+            )
+        else:
+            smooth_x = sum_x / weight_sum
+            smooth_y = sum_y / weight_sum
+            out_v = wp.vec3(
+                (1.0 - strength_f) * raw_v[0] + strength_f * smooth_x,
+                (1.0 - strength_f) * raw_v[1] + strength_f * smooth_y,
+                raw_v[2],
+            )
+    if freeze_z != 0:
+        out_v = wp.vec3(out_v[0], out_v[1], 0.0)
+    regularized_profile[j] = out_v
+
+
+@wp.kernel
+def proximal_laplacian_plastic_regularization_iteration_kernel(
+    flat_joint_indices: wp.array(dtype=int),
+    flat_group_ids: wp.array(dtype=int),
+    flat_local_indices: wp.array(dtype=int),
+    group_offsets: wp.array(dtype=int),
+    group_lengths: wp.array(dtype=int),
+    joint_kappa_plastic_next: wp.array(dtype=wp.vec3),
+    active_mask: wp.array(dtype=int),
+    src_profile: wp.array(dtype=wp.vec3),
+    dst_profile: wp.array(dtype=wp.vec3),
+    lambda_reg: float,
+    freeze_z: int,
+):
+    """One Jacobi iteration for first-difference proximal smoothing."""
+    tid = wp.tid()
+    j = flat_joint_indices[tid]
+    raw_v = joint_kappa_plastic_next[j]
+    if active_mask[j] == 0 or lambda_reg <= 0.0:
+        if freeze_z != 0:
+            raw_v = wp.vec3(raw_v[0], raw_v[1], 0.0)
+        dst_profile[j] = raw_v
+        return
+
+    group = flat_group_ids[tid]
+    local = flat_local_indices[tid]
+    offset = group_offsets[group]
+    length = group_lengths[group]
+    sum_x = float(0.0)
+    sum_y = float(0.0)
+    count = float(0.0)
+
+    if local > 0:
+        left_j = flat_joint_indices[offset + local - 1]
+        if active_mask[left_j] != 0:
+            left_v = src_profile[left_j]
+            sum_x += left_v[0]
+            sum_y += left_v[1]
+            count += 1.0
+    if local + 1 < length:
+        right_j = flat_joint_indices[offset + local + 1]
+        if active_mask[right_j] != 0:
+            right_v = src_profile[right_j]
+            sum_x += right_v[0]
+            sum_y += right_v[1]
+            count += 1.0
+
+    denom = 1.0 + lambda_reg * count
+    out_v = wp.vec3((raw_v[0] + lambda_reg * sum_x) / denom, (raw_v[1] + lambda_reg * sum_y) / denom, raw_v[2])
+    if freeze_z != 0:
+        out_v = wp.vec3(out_v[0], out_v[1], 0.0)
+    dst_profile[j] = out_v
+
+
+@wp.kernel
+def accumulate_plastic_regularization_sums_kernel(
+    flat_joint_indices: wp.array(dtype=int),
+    flat_group_ids: wp.array(dtype=int),
+    joint_kappa_plastic_next: wp.array(dtype=wp.vec3),
+    regularized_profile: wp.array(dtype=wp.vec3),
+    active_mask: wp.array(dtype=int),
+    group_active_count: wp.array(dtype=float),
+    raw_sum_x: wp.array(dtype=float),
+    raw_sum_y: wp.array(dtype=float),
+    reg_sum_x: wp.array(dtype=float),
+    reg_sum_y: wp.array(dtype=float),
+    raw_pos_x: wp.array(dtype=float),
+    raw_neg_x: wp.array(dtype=float),
+    raw_pos_y: wp.array(dtype=float),
+    raw_neg_y: wp.array(dtype=float),
+    reg_pos_x: wp.array(dtype=float),
+    reg_neg_x: wp.array(dtype=float),
+    reg_pos_y: wp.array(dtype=float),
+    reg_neg_y: wp.array(dtype=float),
+    lobe_aware: int,
+):
+    tid = wp.tid()
+    j = flat_joint_indices[tid]
+    if active_mask[j] == 0:
+        return
+    group = flat_group_ids[tid]
+    raw_v = joint_kappa_plastic_next[j]
+    reg_v = regularized_profile[j]
+    wp.atomic_add(group_active_count, group, 1.0)
+    wp.atomic_add(raw_sum_x, group, raw_v[0])
+    wp.atomic_add(raw_sum_y, group, raw_v[1])
+    wp.atomic_add(reg_sum_x, group, reg_v[0])
+    wp.atomic_add(reg_sum_y, group, reg_v[1])
+    if lobe_aware != 0:
+        if raw_v[0] > 1.0e-12:
+            wp.atomic_add(raw_pos_x, group, raw_v[0])
+            wp.atomic_add(reg_pos_x, group, reg_v[0])
+        elif raw_v[0] < -1.0e-12:
+            wp.atomic_add(raw_neg_x, group, raw_v[0])
+            wp.atomic_add(reg_neg_x, group, reg_v[0])
+        if raw_v[1] > 1.0e-12:
+            wp.atomic_add(raw_pos_y, group, raw_v[1])
+            wp.atomic_add(reg_pos_y, group, reg_v[1])
+        elif raw_v[1] < -1.0e-12:
+            wp.atomic_add(raw_neg_y, group, raw_v[1])
+            wp.atomic_add(reg_neg_y, group, reg_v[1])
+
+
+@wp.kernel
+def finalize_plastic_regularization_kernel(
+    flat_joint_indices: wp.array(dtype=int),
+    flat_group_ids: wp.array(dtype=int),
+    joint_kappa_plastic_next: wp.array(dtype=wp.vec3),
+    regularized_profile: wp.array(dtype=wp.vec3),
+    active_mask: wp.array(dtype=int),
+    group_active_count: wp.array(dtype=float),
+    raw_sum_x: wp.array(dtype=float),
+    raw_sum_y: wp.array(dtype=float),
+    reg_sum_x: wp.array(dtype=float),
+    reg_sum_y: wp.array(dtype=float),
+    raw_pos_x: wp.array(dtype=float),
+    raw_neg_x: wp.array(dtype=float),
+    raw_pos_y: wp.array(dtype=float),
+    raw_neg_y: wp.array(dtype=float),
+    reg_pos_x: wp.array(dtype=float),
+    reg_neg_x: wp.array(dtype=float),
+    reg_pos_y: wp.array(dtype=float),
+    reg_neg_y: wp.array(dtype=float),
+    preserve_integral: int,
+    lobe_aware: int,
+    freeze_z: int,
+):
+    tid = wp.tid()
+    j = flat_joint_indices[tid]
+    group = flat_group_ids[tid]
+    raw_v = joint_kappa_plastic_next[j]
+    out_v = raw_v
+    if active_mask[j] != 0:
+        out_v = regularized_profile[j]
+        if preserve_integral != 0:
+            eps = 1.0e-12
+            count = group_active_count[group]
+            if lobe_aware == 0:
+                rsx = raw_sum_x[group]
+                rsy = raw_sum_y[group]
+                gsx = reg_sum_x[group]
+                gsy = reg_sum_y[group]
+                x = out_v[0]
+                y = out_v[1]
+                if wp.abs(rsx) > eps and wp.abs(gsx) > eps:
+                    x = x * (rsx / gsx)
+                elif wp.abs(rsx) <= eps and count > 0.0:
+                    x = x - gsx / count
+                if wp.abs(rsy) > eps and wp.abs(gsy) > eps:
+                    y = y * (rsy / gsy)
+                elif wp.abs(rsy) <= eps and count > 0.0:
+                    y = y - gsy / count
+                out_v = wp.vec3(x, y, out_v[2])
+            else:
+                x = out_v[0]
+                y = out_v[1]
+                if raw_v[0] > eps and wp.abs(reg_pos_x[group]) > eps:
+                    x = x * (raw_pos_x[group] / reg_pos_x[group])
+                elif raw_v[0] < -eps and wp.abs(reg_neg_x[group]) > eps:
+                    x = x * (raw_neg_x[group] / reg_neg_x[group])
+                if raw_v[1] > eps and wp.abs(reg_pos_y[group]) > eps:
+                    y = y * (raw_pos_y[group] / reg_pos_y[group])
+                elif raw_v[1] < -eps and wp.abs(reg_neg_y[group]) > eps:
+                    y = y * (raw_neg_y[group] / reg_neg_y[group])
+                out_v = wp.vec3(x, y, out_v[2])
+    if freeze_z != 0:
+        out_v = wp.vec3(out_v[0], out_v[1], 0.0)
+    joint_kappa_plastic_next[j] = out_v

@@ -108,7 +108,15 @@ class Example:
 
         # Plasticity parameters for L-shape at joint 10
         self.enable_plasticity = True
+        self.plastic_joint_local_index = 10
         self.yield_bend = 0.5
+        self.plastic_flow_rate = 1.0
+        self.yield_bend_hardening = 0.0
+        self.enable_plastic_regularization = True
+        self.plastic_regularization_mode = "gaussian-profile"
+        self.plastic_regularization_radius = 2
+        self.plastic_regularization_sigma = 1.0
+        self.plastic_regularization_strength = 0.5
 
         # Contact parameters
         self.rope_body_contact_margin = 0.003
@@ -268,14 +276,19 @@ class Example:
             rigid_body_contact_buffer_size=1024,
             rigid_body_particle_contact_buffer_size=2048,
             rigid_enable_yield_plasticity=self.enable_plasticity,
+            rigid_enable_plastic_regularization=self.enable_plasticity and self.enable_plastic_regularization,
+            rigid_plastic_regularization_backend="warp",
+            rigid_plastic_regularization_mode=self.plastic_regularization_mode,
+            rigid_plastic_regularization_radius=self.plastic_regularization_radius,
+            rigid_plastic_regularization_sigma=self.plastic_regularization_sigma,
+            rigid_plastic_regularization_strength=self.plastic_regularization_strength,
+            rigid_plastic_regularization_preserve_integral=True,
+            rigid_plastic_regularization_active_region="increment-support",
+            rigid_plastic_regularization_grouping="auto",
         )
 
-        # Set yield threshold
         if self.enable_plasticity:
-            self.rope_solver.set_cable_yield_plasticity_parameters(self.yield_bend, self.model)
-
-        # Apply initial plastic deformation to create L-shape at joint 10
-        # self.apply_initial_plastic_bend()
+            self.configure_rope_plasticity()
 
         # Attach model to viewer
         self.viewer.set_model(self.model)
@@ -301,39 +314,18 @@ class Example:
             num_segments=self.num_segments,
         )
 
-        # Create rope with per-joint plasticity at joint 10 (between bodies 10 and 11)
-        # yield_bend_per_joint uses local joint indexing (0-based)
-        if self.enable_plasticity:
-            # Set high yield threshold (infinite) for all joints, then override for joint 10
-            # This makes joint 10 the only plastic joint in the rope
-            self.rope_bodies, self.rope_joints = scene.add_rod(
-                positions=points,
-                quaternions=quats,
-                radius=self.rope_radius,
-                cfg=None,
-                stretch_stiffness=self.stretch_stiffness,
-                stretch_damping=self.stretch_damping,
-                bend_stiffness=self.bend_stiffness,
-                bend_damping=self.bend_damping,
-                yield_bend=0.0 if self.enable_plasticity else None,  # 0.0 = infinite threshold (no plasticity)
-                yield_bend_per_joint={10: self.yield_bend} if self.enable_plasticity else None,
-                label="rope",
-                wrap_in_articulation=True,
-            )
-        else:
-            self.rope_bodies, self.rope_joints = scene.add_rod(
-                positions=points,
-                quaternions=quats,
-                radius=self.rope_radius,
-                cfg=None,
-                stretch_stiffness=self.stretch_stiffness,
-                stretch_damping=self.stretch_damping,
-                bend_stiffness=self.bend_stiffness,
-                bend_damping=self.bend_damping,
-                yield_bend=None,
-                label="rope",
-                wrap_in_articulation=True,
-            )
+        self.rope_bodies, self.rope_joints = scene.add_rod(
+            positions=points,
+            quaternions=quats,
+            radius=self.rope_radius,
+            cfg=None,
+            stretch_stiffness=self.stretch_stiffness,
+            stretch_damping=self.stretch_damping,
+            bend_stiffness=self.bend_stiffness,
+            bend_damping=self.bend_damping,
+            label="rope",
+            wrap_in_articulation=True,
+        )
 
         rope_body_set = set(self.rope_bodies)
         rope_shape_ids = [shape_id for shape_id, body_id in enumerate(scene.shape_body) if body_id in rope_body_set]
@@ -352,6 +344,21 @@ class Example:
             scene.body_inertia[body_id] = wp.mat33(I_xx, 0.0, 0.0, 0.0, I_yy, 0.0, 0.0, 0.0, I_zz)
 
         print(f"Created rope with {len(self.rope_bodies)} bodies and {len(self.rope_joints)} joints")
+
+    def configure_rope_plasticity(self):
+        if not self.rope_joints:
+            return
+        if not (0 <= self.plastic_joint_local_index < len(self.rope_joints)):
+            raise ValueError(
+                f"plastic_joint_local_index {self.plastic_joint_local_index} out of range "
+                f"[0, {len(self.rope_joints)})"
+            )
+
+        plastic_joint = int(self.rope_joints[self.plastic_joint_local_index])
+        self.plastic_joint_index = plastic_joint
+        self.rope_solver.set_cable_yield_plasticity_parameters({plastic_joint: self.yield_bend}, self.model)
+        self.rope_solver.set_cable_plastic_flow_rate({plastic_joint: self.plastic_flow_rate}, self.model)
+        self.rope_solver.set_cable_yield_bend_hardening({plastic_joint: self.yield_bend_hardening}, self.model)
 
     def _build_left_key_poses(self) -> np.ndarray:
         clamp_open = 0.08
